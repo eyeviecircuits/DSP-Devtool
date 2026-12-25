@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>DSP Patcher</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="DSP Patcher">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0c0c0c" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icon-192.png">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<header id="toolbar">
+  <div id="buttons"></div>
+  <input id="name" type="text" aria-label="Patch name" autocomplete="off" autocapitalize="off" spellcheck="false">
+</header>
+<nav id="palette" aria-label="Blocks"></nav>
+<aside id="panel" hidden></aside>
+<div id="messages" role="status"></div>
+<footer id="status"><span id="memory"></span><span id="state"></span></footer>
+<input id="picker" type="file" accept=".json,application/json" hidden>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>

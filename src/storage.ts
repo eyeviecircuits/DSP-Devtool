@@ -1,0 +1,59 @@
+// Autosave. The patch and its whole undo history live in IndexedDB.
+import type { Delta } from './model/history';
+import { fromFile, toFile } from './model/patch';
+import type { Patch } from './model/patch';
+
+export interface Saved { patch: Patch; history: Delta[]; cursor: number }
+
+const done = (t: IDBTransaction) => new Promise<void>((ok, no) => {
+  t.oncomplete = () => ok();
+  t.onabort = t.onerror = () => no(t.error ?? new Error('storage failed'));
+});
+const result = <T>(r: IDBRequest<T>) => new Promise<T>((ok, no) => {
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => no(r.error);
+});
+
+export class Storage {
+  private constructor(private db: IDBDatabase) {}
+
+  static async open(): Promise<Storage> {
+    const r = indexedDB.open('dsp-patcher', 1);
+    r.onupgradeneeded = () => {
+      r.result.createObjectStore('state');
+      r.result.createObjectStore('history');
+    };
+    return new Storage(await result(r));
+  }
+
+  async load(): Promise<Saved | null> {
+    const t = this.db.transaction(['state', 'history']);
+    const [state, history] = await Promise.all([
+      result(t.objectStore('state').get('main')) as Promise<{ file: unknown; cursor: number } | undefined>,
+      result(t.objectStore('history').getAll()) as Promise<Delta[]>,
+    ]);
+    if (!state) return null;
+    try {
+      return { patch: fromFile(state.file), history, cursor: state.cursor };
+    } catch (e) {
+      // Keep the unreadable copy instead of letting the next change overwrite it.
+      const w = this.db.transaction('state', 'readwrite');
+      w.objectStore('state').put(state, `unreadable-${Date.now()}`);
+      await done(w);
+      throw e;
+    }
+  }
+
+  /** One transaction, so a sudden close can't leave the patch and history out of step. */
+  save(patch: Patch, cursor: number, added?: Delta): Promise<void> {
+    const t = this.db.transaction(['state', 'history'], 'readwrite');
+    if (added) {
+      const h = t.objectStore('history');
+      h.delete(IDBKeyRange.lowerBound(cursor - 1));
+      h.put(added, cursor - 1);
+    }
+    t.objectStore('state').put({ file: toFile(patch), cursor }, 'main');
+    t.commit(); // don't wait for the page to come back to it: the app may be closing
+    return done(t);
+  }
+}
