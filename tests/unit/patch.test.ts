@@ -20,7 +20,7 @@ test('starting values match the spec', () => {
     in: {}, out: { signal: 0 },
     delay: { signal: 0, time: 1, max: 48000, unit: 'samples', interp: 'none', storage: 'float32' },
     add: { a: 0, b: 0 }, multiply: { a: 0, b: 1 },
-    curve: { signal: 0, xmin: -1, xmax: 1, ymin: -1, ymax: 1, size: 1024, outside: 'extend', join: 'straight' },
+    curve: { signal: 0, xmin: -1, xmax: 1, ymin: -1, ymax: 1, size: 1024, outside: 'extend', join: 'straight', quality: '1x' },
     smooth: { signal: 0, amount: 0, unit: 'ms' }, ramp: { rate: 0, reset: 0 }, noise: { seed: 0 },
     compare: { a: 0, b: 0 }, hold: { signal: 0, trigger: 0 }, pot: { index: '1' }, toggle: { index: '1' },
   });
@@ -107,7 +107,7 @@ test('bad files are refused with a reason', () => {
   const bad = (change: (f: any) => void) => { const f = structuredClone(good); change(f); return () => parsePatch(JSON.stringify(f)); };
   expect(() => parsePatch('nope')).toThrow('not JSON');
   expect(() => parsePatch('{}')).toThrow('not a DSP patcher');
-  expect(bad((f) => { f.version = 6; })).toThrow('newer');
+  expect(bad((f) => { f.version = 7; })).toThrow('newer');
   expect(bad((f) => { f.blocks[0].type = 'reverb'; })).toThrow('Unknown block');
   expect(bad((f) => { f.blocks[0].numbers.a = null; })).toThrow('has no a');
   expect(bad((f) => { f.cables[0].from = 9; })).toThrow("isn't there");

@@ -12,6 +12,7 @@ typedef struct {
     float out, prev;
     dsp_delay delay;
     dsp_curve curve;
+    dsp_over over;
     dsp_smooth smooth;
     dsp_ramp ramp;
     dsp_hold hold;
@@ -147,6 +148,7 @@ void engine_reset(void)
         node *k = &nodes[i];
         k->out = k->prev = 0.0f;
         if (k->bytes) memset(k->delay.buffer, 0, k->bytes);
+        memset(&k->over, 0, sizeof k->over);
         memset(&k->smooth, 0, sizeof k->smooth);
         memset(&k->ramp, 0, sizeof k->ramp);
         memset(&k->hold, 0, sizeof k->hold);
@@ -209,7 +211,7 @@ void engine_process(int frames)
                                        delay_in_ms(&k->n) ? dsp_ms_to_samples(time) : time);
                 }
                 break;
-            case NODE_CURVE: v = dsp_curve_read(&k->curve, k->n.options, read_input(k, 0)); break;
+            case NODE_CURVE: v = dsp_curve_next(&k->curve, k->n.options & 3, 1 << (k->n.options >> 2), &k->over, read_input(k, 0)); break;
             case NODE_SMOOTH: v = dsp_smooth_next(&k->smooth, k->n.options, read_input(k, 0), read_input(k, 1)); break;
             case NODE_RAMP: v = dsp_ramp_next(&k->ramp, read_input(k, 0), read_input(k, 1)); break;
             case NODE_NOISE: v = dsp_noise_next(&k->noise); break;

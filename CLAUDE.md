@@ -62,13 +62,14 @@ literal reading and removed at the owner's request; don't bring it back.
 - Waveforms: 1 ms per canvas unit, lowest and highest value of each ms, moving from output to input.
   Drawn as rectangles because stroked lines were several times slower.
 - The limiter is a plain ceiling with no release time, which is what keeps everything below it untouched.
+- Curve's oversampling switch (1x, 2x, 4x) uses half-band all-pass filters and makes the sound a few samples late.
 - int16 storage rounds to steps of 1/32767, with no dither.
 - A fault freezes the engine until Reset, which clears all state. Opening a file also clears it.
 - Changing a delay's maximum or storage keeps what it holds.
 
 - A block dropped on a cable turns to face the way the cable runs. A block already wired at its first
   input or its output only moves.
-- File version 5 added sliders and switching groups off. Version 4 added groups. Version 3 added drawn and formula curves. In version 2, x and y became a symbol's centre, plus `flip` and an optional cable `route`. Version 1 is
+- File version 6 added oversampling on Curve, and an effect's face and tint. Version 5 added sliders and switching groups off. Version 4 added groups. Version 3 added drawn and formula curves. In version 2, x and y became a symbol's centre, plus `flip` and an optional cable `route`. Version 1 is
   upgraded on open, autosaved undo history included.
 
 - An effect is a group. Each one placed or duplicated has contents of its own. (Patches saved earlier may
@@ -90,8 +91,11 @@ literal reading and removed at the owner's request; don't bring it back.
 
 ## Layout
 - `src/model/groups.ts` edits groups, `flatten.ts` removes them before running, `mutate.ts` makes random changes.
-- `src/model/effects.ts` builds the standard effects from the primitives. `tests/unit/effects.test.ts` checks
-  loudness, every slider at both ends, and that off means a plain wire.
+- `src/model/effects.ts` describes the standard effects, using the tools in `workshop.ts`, which also lays out
+  their schematics. `tests/unit/effects.test.ts` holds them to measurements: loudness, stray tones, tuning,
+  decay, compression. The owner wants them at the level of a great plugin, so extend those when adding one.
+- `src/ui/faces.ts` and `faces.worker.ts`: the picture on each effect is measured by running it, so it stays
+  true after edits. `readout` turns sliders into real units through the Curve inside, whose `title` is its unit.
 - `src/store.ts`: inside a group, `patch` and `base` are its contents; `whole` is the complete patch.
 - `src/ui/deck.ts` is the play strip.
 - `dsp/primitives.h` holds each primitive once, for preview and export. `dsp/engine.c` runs a compiled patch.

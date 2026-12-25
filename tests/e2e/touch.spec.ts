@@ -392,6 +392,7 @@ test('effects: tap to build a line, slide, switch off, swap, look inside', async
   await page.getByRole('button', { name: 'Turn off' }).tap();
   expect((await patch(page)).blocks[drive].off).toBe(true);
   // Drag fold onto the drive to swap it. The lfo's cable has no matching slider there and goes.
+  await page.locator('#palette').getByRole('button', { name: 'fold' }).scrollIntoViewIfNeeded();
   const f = (await page.locator('#palette').getByRole('button', { name: 'fold' }).boundingBox())!;
   await page.waitForTimeout(400);
   await finger.drag({ x: f.x + 20, y: f.y + 20 }, await middle(page, drive), 10);
@@ -454,7 +455,7 @@ test('autosave survives closing, with undo history; files round-trip', async ({ 
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Save' }).tap();
   const file = await (await download).path();
-  expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ format: 'dsp-patcher', version: 5 });
+  expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ format: 'dsp-patcher', version: 6 });
   await page.close();
 
   const again = await context.newPage();

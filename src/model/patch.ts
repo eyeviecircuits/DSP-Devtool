@@ -18,6 +18,10 @@ export interface Cable {
 export interface Group {
   id: number;
   name: string;
+  /** Which picture of itself it shows. See src/ui/faces.ts. */
+  face?: string;
+  /** Its colour, as a hue from 0 to 360. */
+  tint?: number;
   blocks: Record<number, Block>;
   cables: Record<number, Cable>;
 }
@@ -42,7 +46,7 @@ export const cableInto = (p: Patch, to: number, input: string) =>
 export const totalDelayBytes = (p: Patch) => blocksOf(p).reduce((t, b) => t + delayBytes(b), 0);
 export const blockName = (b: Block) =>
   b.type === 'pot' || b.type === 'toggle' ? `${BLOCK_DEFS[b.type].title} ${b.switches.index} #${b.id}`
-    : `${b.title ?? BLOCK_DEFS[b.type].title} #${b.id}`;
+    : `${(b.type !== 'curve' && b.title) || BLOCK_DEFS[b.type].title} #${b.id}`;
 
 export const nextId = (rec: Record<number, unknown>) => Math.max(0, ...Object.keys(rec).map(Number)) + 1;
 
@@ -220,7 +224,7 @@ export function hasUnmarkedLoop(p: Patch): boolean {
 // --- File format ---------------------------------------------------------
 
 export const FORMAT = 'dsp-patcher';
-export const VERSION = 5; // 3 added drawn and formula curves, 4 groups, 5 sliders and switching groups off
+export const VERSION = 6; // 3 added drawn and formula curves, 4 groups, 5 sliders and switching groups off, 6 oversampling and faces
 
 /** Version 1 stored the top left corner of a 160 wide box, and had no flip. */
 export const upgradeBlock = <B extends { x: number; y: number }>(b: B): B & { flip: boolean } =>
@@ -229,7 +233,7 @@ export const upgradeBlock = <B extends { x: number; y: number }>(b: B): B & { fl
 export const toFile = (p: Patch) => ({
   format: FORMAT, version: VERSION, name: p.name,
   blocks: blocksOf(p), cables: cablesOf(p), pots: p.pots, toggles: p.toggles,
-  groups: Object.values(p.groups).map((g) => ({ id: g.id, name: g.name, blocks: Object.values(g.blocks), cables: Object.values(g.cables) })),
+  groups: Object.values(p.groups).map((g) => ({ id: g.id, name: g.name, ...(g.face ? { face: g.face } : {}), ...(g.tint === undefined ? {} : { tint: g.tint }), blocks: Object.values(g.blocks), cables: Object.values(g.cables) })),
 });
 
 export const serialize = (p: Patch) => JSON.stringify(toFile(p), null, 1) + '\n';
@@ -248,7 +252,7 @@ export function parsePatch(text: string): Patch {
 export function fromFile(raw: unknown): Patch {
   if (!isObj(raw) || raw.format !== FORMAT) return fail('This file is not a DSP patcher patch.');
   if (!isNum(raw.version) || raw.version > VERSION) return fail(`Patch version ${String(raw.version)} is newer than this app reads (${VERSION}).`);
-  if (![1, 2, 3, 4, 5].includes(raw.version)) return fail(`Unknown patch version ${raw.version}.`);
+  if (![1, 2, 3, 4, 5, 6].includes(raw.version)) return fail(`Unknown patch version ${raw.version}.`);
   if (typeof raw.name !== 'string' || !Array.isArray(raw.blocks) || !Array.isArray(raw.cables)) return fail('The patch is incomplete.');
 
   const p = emptyPatch();
@@ -258,7 +262,7 @@ export function fromFile(raw: unknown): Patch {
     if (!Array.isArray(raw.groups)) return fail('The patch is incomplete.');
     for (const g of raw.groups as unknown[]) {
       if (!isObj(g) || !isId(g.id) || typeof g.name !== 'string' || p.groups[g.id] || !Array.isArray(g.blocks) || !Array.isArray(g.cables)) return fail('A group is damaged.');
-      p.groups[g.id] = { id: g.id, name: g.name, blocks: readBlocks(g.blocks, false, true), cables: {} };
+      p.groups[g.id] = { id: g.id, name: g.name, ...(typeof g.face === 'string' ? { face: g.face } : {}), ...(isNum(g.tint) ? { tint: g.tint } : {}), blocks: readBlocks(g.blocks, false, true), cables: {} };
     }
     for (const g of raw.groups as { id: number; cables: unknown[] }[]) checkContents(p, p.groups[g.id]!.blocks, []);
     if (nestsItself(p.groups)) fail('A group contains itself.');
@@ -372,6 +376,7 @@ function readBlock(raw: unknown, old: boolean): Block {
     if (raw.off === true) b.off = true;
     for (const [key, v] of Object.entries(raw.numbers)) if (isNum(v)) b.numbers[key] = v;
   }
+  if (b.type === 'curve' && typeof raw.title === 'string') b.title = raw.title;
   if (b.type === 'gin') {
     if (typeof raw.title !== 'string') return fail('A block is damaged.');
     b.title = raw.title;
@@ -383,7 +388,7 @@ function readBlock(raw: unknown, old: boolean): Block {
     b.numbers[key] = v;
   }
   for (const { key, options } of d.switches) {
-    const v = raw.switches[key] ?? (b.type === 'gin' ? 'cable' : undefined); // version 4 had no sliders
+    const v = raw.switches[key] ?? (['shown', 'quality'].includes(key) ? b.switches[key] : undefined); // added in versions 5 and 6
     if (typeof v !== 'string' || !options.includes(v)) return fail(`${blockName(b)} has no valid ${key}.`);
     b.switches[key] = v;
   }

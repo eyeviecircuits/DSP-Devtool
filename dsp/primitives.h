@@ -138,6 +138,52 @@ static inline float dsp_curve_read(const dsp_curve *c, int outside, float x)
     return dsp_flush(t[i] + (t[i + 1] - t[i]) * (pos - (float)i));
 }
 
+/* ---- Oversampling, for Curve ------------------------------------------------
+ * Bending a wave makes overtones. Those above half the sample rate fold back
+ * down as harsh, out of tune sounds. Running the curve 2 or 4 times as fast and
+ * filtering the result keeps them out. The filters are pairs of all-pass chains
+ * (elliptic half-band, 77 dB and 60 dB), flat to 19.5 kHz.
+ * Start the state at all zeros. It delays the sound by a few samples. */
+
+typedef struct { float x, y; } dsp_allpass;
+typedef struct {
+    dsp_allpass up2[6], up4[3], down4[3], down2[6];
+} dsp_over;
+
+static const float dsp_half6[6] = { 0.063968381f, 0.227341462f, 0.429655117f, 0.621937244f, 0.785891066f, 0.929044448f };
+static const float dsp_half3[3] = { 0.108676926f, 0.384183535f, 0.760625270f };
+
+/* Every other section, starting at first: one of the two chains. */
+static inline float dsp_chain(dsp_allpass *s, const float *c, int first, int count, float x)
+{
+    int i;
+    for (i = first; i < count; i += 2) {
+        const float y = dsp_flush((x - s[i].y) * c[i] + s[i].x);
+        s[i].x = x;
+        s[i].y = y;
+        x = y;
+    }
+    return x;
+}
+
+static inline float dsp_curve_twice(const dsp_curve *c, int outside, dsp_allpass *up, dsp_allpass *down, const float *k, int n, float x)
+{
+    const float a = dsp_curve_read(c, outside, dsp_chain(up, k, 0, n, x));
+    const float b = dsp_curve_read(c, outside, dsp_chain(up, k, 1, n, x));
+    return dsp_flush((dsp_chain(down, k, 0, n, b) + dsp_chain(down, k, 1, n, a)) * 0.5f);
+}
+
+/* times is 1, 2 or 4. */
+static inline float dsp_curve_next(const dsp_curve *c, int outside, int times, dsp_over *o, float x)
+{
+    float a, b;
+    if (times == 1) return dsp_curve_read(c, outside, x);
+    if (times == 2) return dsp_curve_twice(c, outside, o->up2, o->down2, dsp_half6, 6, x);
+    a = dsp_curve_twice(c, outside, o->up4, o->down4, dsp_half3, 3, dsp_chain(o->up2, dsp_half6, 0, 6, x));
+    b = dsp_curve_twice(c, outside, o->up4, o->down4, dsp_half3, 3, dsp_chain(o->up2, dsp_half6, 1, 6, x));
+    return dsp_flush((dsp_chain(o->down2, dsp_half6, 0, 6, b) + dsp_chain(o->down2, dsp_half6, 1, 6, a)) * 0.5f);
+}
+
 /* ---- Smooth ---------------------------------------------------------------
  * One-pole low-pass: y += c * (x - y). Start the state at all zeros. */
 

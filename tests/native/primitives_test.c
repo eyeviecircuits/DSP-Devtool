@@ -98,6 +98,32 @@ int main(void)
         CHECK_EQ(dsp_curve_read(&b, DSP_EXTEND, 6.0f), 0.0f);
         CHECK_EQ(dsp_curve_read(&b, DSP_EXTEND, -2.0f), -1.0f);
     }
+    { /* Oversampling: how much folds back when a loud 7 kHz tone is clipped hard */
+        static float hard[4097];
+        static const int rates[3] = { 1, 2, 4 };
+        double folded[3], kept[3];
+        int r;
+        for (i = 0; i < 4097; i++) { const float x = (float)(i - 2048) / 2048.0f * 8.0f; hard[i] = x > 1.0f ? 1.0f : x < -1.0f ? -1.0f : x; }
+        for (r = 0; r < 3; r++) {
+            const dsp_curve c = { hard, 4097, -8.0f, 8.0f };
+            dsp_over o = { 0 };
+            double re = 0.0, im = 0.0, all = 0.0, re3 = 0.0, im3 = 0.0;
+            const double w = 2.0 * 3.14159265358979 * 7000.0 / 48000.0;
+            for (i = -4800; i < 48000; i++) {
+                const double y = (double)dsp_curve_next(&c, DSP_HOLD_ENDS, rates[r], &o, (float)(4.0 * sin(w * i)));
+                if (i < 0) continue;
+                re += y * cos(w * i); im += y * sin(w * i);
+                re3 += y * cos(3.0 * w * i); im3 += y * sin(3.0 * w * i);
+                all += y * y;
+            }
+            kept[r] = 2.0 * (re * re + im * im) / 48000.0 / 48000.0;
+            /* 21 kHz is a true overtone; everything else that isn't 7 kHz folded back. */
+            folded[r] = all / 48000.0 - kept[r] - 2.0 * (re3 * re3 + im3 * im3) / 48000.0 / 48000.0;
+            printf("%dx: folded tones %.1f dB below the note\n", rates[r], -10.0 * log10(folded[r] / kept[r]));
+        }
+        CHECK(folded[1] < folded[0] / 30.0 && folded[2] < folded[1] / 10.0);
+        CHECK(fabs(10.0 * log10(kept[2] / kept[0])) < 0.5);
+    }
     { /* Smooth */
         dsp_smooth s = { 0 };
         double worst = 0.0;

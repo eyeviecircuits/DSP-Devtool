@@ -28,7 +28,7 @@ export interface Block {
   shape?: CurveShape;
   /** group: which one this is a copy of. Its title and inputs are kept in step by settle() in groups.ts. */
   group?: number;
-  title?: string; // group: its name; gin: the input's name
+  title?: string; // group: its name; gin: the input's name; curve: the unit its values are shown in
   ports?: NumberDef[];
   /** group: switched off, so its first cable input goes straight through. */
   off?: boolean;
@@ -40,7 +40,7 @@ export const mainInput = (b: Block) => b.ports?.find((n) => !n.slider)?.key;
 export const inputsOf = (b: Block): NumberDef[] => b.ports ?? BLOCK_DEFS[b.type].inputs;
 
 /** slider: shown on a group as a slider from 0 to 1 instead of a plain input. */
-export interface NumberDef { key: string; label: string; start: number; slider?: boolean }
+export interface NumberDef { key: string; label: string; start: number; slider?: boolean; unit?: string }
 export interface SwitchDef { key: string; label: string; options: string[]; start: string }
 export interface BlockDef {
   type: BlockType;
@@ -74,7 +74,8 @@ export const BLOCK_DEFS: Record<BlockType, BlockDef> = {
     [n('xmin', -1, 'x min'), n('xmax', 1, 'x max'), n('ymin', -1, 'y min'), n('ymax', 1, 'y max'),
       n('size', 1024, 'table size')],
     [s('outside', ['hold', 'extend', 'wrap'], 'extend', 'outside range'),
-      s('join', ['straight', 'smooth'], 'straight', 'join points')]),
+      s('join', ['straight', 'smooth'], 'straight', 'join points'),
+      s('quality', ['1x', '2x', '4x'], '1x', 'oversampling')]),
   smooth: def('smooth', 'Smooth', [n('signal'), n('amount')], [],
     [s('unit', ['Hz', 'ms', 'coeff'], 'ms')]),
   ramp: def('ramp', 'Ramp', [n('rate'), n('reset')]),
@@ -158,5 +159,6 @@ export function limitNotes(b: Block, timeConnected: boolean): string[] {
     return ['0 or less = output frozen'];
   }
   if (b.type === 'ramp') return ['rate in Hz'];
+  if (b.type === 'curve' && b.switches.quality !== '1x') return ['oversampled: a few samples late'];
   return [];
 }

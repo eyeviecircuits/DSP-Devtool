@@ -33,13 +33,13 @@ const SHAPES: Record<Exclude<BlockType, 'group'>, Shape> = {
 };
 
 /** A group is a big block: its name and live output on top, then a row for each input after the main one. */
-export const PIECE = { half: 110, top: 66, row: 44 };
+export const PIECE = { half: 132, top: 88, first: 66, row: 44, face: { top: -58, bottom: 38 } };
 function shapeOf(b: Block): Shape {
   if (b.type !== 'group') return SHAPES[b.type];
   const main = mainInput(b);
   let row = 0;
-  const rows = b.ports!.map((n) => (n.key === main ? 0 : ++row * PIECE.row));
-  return { w0: PIECE.half, w1: PIECE.half, h: PIECE.top, h1: GRID + row * PIECE.row, rows };
+  const rows = b.ports!.map((n) => (n.key === main ? 0 : PIECE.first + row++ * PIECE.row));
+  return { w0: PIECE.half, w1: PIECE.half, h: PIECE.top, h1: row ? PIECE.first + (row - 1) * PIECE.row + GRID + 4 : PIECE.first - GRID, rows };
 }
 
 /** Where a group's sliders are. They run left to right even when it is flipped. */
@@ -118,7 +118,7 @@ export function labelsOf(p: Patch, b: Block): Label[] {
     line(`x ${num('xmin')}..${num('xmax')}`);
     line(`y ${num('ymin')}..${num('ymax')}`);
     const shape = b.shape!;
-    line(`${w.outside} ${shape.kind === 'points' ? w.join : shape.kind} ${num('size')}`);
+    line(`${w.outside} ${shape.kind === 'points' ? w.join : shape.kind} ${num('size')}${w.quality === '1x' ? '' : ` ${w.quality}`}`);
     if (shape.kind === 'formula') line(shape.text);
   }
   if (b.type === 'gin' && w.shown === 'slider') line(`slider, starts at ${num('start')}`);

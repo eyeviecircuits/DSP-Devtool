@@ -16,7 +16,7 @@
 typedef struct {
     int32_t id;       /* the block's number; state follows it from program to program */
     int32_t type;     /* NODE_... */
-    int32_t options;  /* delay: interpolation | storage << 2 | (time in ms) << 3; curve: outside; smooth: unit */
+    int32_t options;  /* delay: interpolation | storage << 2 | (time in ms) << 3; curve: outside | oversampling (0, 1, 2 for 1x, 2x, 4x) << 2; smooth: unit */
     int32_t size;     /* delay: maximum length in samples; curve: table size */
     struct {
         int32_t source; /* -1: value; n: output of node n; -2 - n: its previous output */

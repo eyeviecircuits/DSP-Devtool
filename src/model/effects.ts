@@ -1,322 +1,367 @@
 // The effects that come with the app. Each is an ordinary group: a starting point to play, open
-// and change. Every slider runs from 0 to 1, so a pot, an lfo or a follow can turn any of them;
-// the Curve next to each slider's input turns that into real units.
-import { GRID, newBlock } from './blocks';
-import type { BlockType } from './blocks';
-import { addCopy, bringIn, takeOut } from './groups';
+// and change. Sliders run from 0 to 1, so a pot, an lfo or a follow can turn any of them.
+//
+// Levels are set by measurement, not by ear: tests/unit/effects.test.ts renders every one.
 import type { Saved } from './groups';
-import { connect, emptyPatch, nextId } from './patch';
-import type { Patch } from './patch';
+import { effect } from './workshop';
+import type { Node, Workshop } from './workshop';
 
-interface Options { n?: Record<string, number>; s?: Record<string, string>; f?: string; flip?: boolean }
+/** The last slider of most effects. 0.7 is the level the effect was matched at. */
+const level = (w: Workshop, x: Node, match: number) => w.mul(x, w.knob(w.slider('level', 0.7), `${match}*(x/0.7)^2`));
 
-class Builder {
-  p: Patch = emptyPatch();
-  add(type: BlockType, x: number, y: number, o: Options = {}): number {
-    const id = nextId(this.p.blocks);
-    const b = newBlock(id, type, x * GRID, y * GRID);
-    Object.assign(b.numbers, o.n);
-    Object.assign(b.switches, o.s);
-    if (o.f) b.shape = { kind: 'formula', text: o.f };
-    b.flip = !!o.flip;
-    this.p = { ...this.p, blocks: { ...this.p.blocks, [id]: b } };
-    return id;
-  }
-  /** Connect blocks in a row, each to the next one's first input unless it is named. */
-  wire(...steps: (number | [id: number, input: string])[]) {
-    for (let i = 0; i + 1 < steps.length; i++) {
-      const from = steps[i]!;
-      const to = steps[i + 1]!;
-      const [id, input] = typeof to === 'number' ? [to, ['add', 'multiply', 'compare'].includes(this.p.blocks[to]!.type) ? 'a' : this.p.blocks[to]!.type === 'ramp' ? 'rate' : 'signal'] : to;
-      this.p = connect(this.p, typeof from === 'number' ? from : from[0], id, input);
-    }
-  }
-  input(name: string, x: number, y: number): number {
-    const id = this.add('gin', x, y);
-    this.p.blocks[id]!.title = name;
-    return id;
-  }
-  /** A slider, the Curve that gives it real units, and a Smooth so that moving it doesn't click. */
-  slider(name: string, start: number, formula: string, range: [number, number], x: number, y: number, ms = 20): number {
-    const pin = this.input(name, x, y);
-    this.p.blocks[pin]!.numbers.start = start;
-    this.p.blocks[pin]!.switches.shown = 'slider';
-    const curve = this.add('curve', x + 7, y, { f: formula, n: { xmin: 0, ymin: range[0], ymax: range[1], size: 256 }, s: { outside: 'hold' } });
-    this.wire(pin, curve);
-    if (!ms) return curve;
-    const smooth = this.add('smooth', x + 15, y, { n: { amount: ms } });
-    this.wire(curve, smooth);
-    return smooth;
-  }
-  output(from: number, x: number, y: number) { this.wire(from, this.add('gout', x, y)); }
-  /** A copy of another effect inside this one. */
-  use(s: Saved, x: number, y: number): number {
-    const there = bringIn(this.p, s);
-    const made = addCopy(there.patch, there.group, x * GRID, y * GRID);
-    this.p = made.patch;
-    return made.id;
-  }
-  port(id: number, label: string): [number, string] { return [id, this.p.blocks[id]!.ports!.find((n) => n.label === label)!.key]; }
-}
+// --- Grit ---------------------------------------------------------------------
 
-function effect(name: string, build: (b: Builder) => void): Saved {
-  const b = new Builder();
-  build(b);
-  const group = nextId(b.p.groups);
-  return takeOut({ ...b.p, groups: { ...b.p.groups, [group]: { id: group, name, blocks: b.p.blocks, cables: b.p.cables } } }, group);
-}
-
-const level = (b: Builder, from: number, start: number, x: number, y = 0) => {
-  const k = b.slider('level', start, 'x^2', [0, 1], x - 19, 10);
-  const v = b.add('multiply', x, y);
-  b.wire(from, v);
-  b.wire(k, [v, 'b']);
-  return v;
-};
-
-/** Fade between dry and wet. */
-const mix = (b: Builder, dry: number, wet: number, start: number, x: number, y: number) => {
-  const k = b.slider('mix', start, 'x', [0, 1], x - 24, y + 24);
-  const rest = b.add('curve', x - 2, y + 16, { f: '1-x', n: { xmin: 0, ymin: 0, size: 2 } });
-  const d = b.add('multiply', x + 5, y);
-  const w = b.add('multiply', x + 5, y + 8);
-  const sum = b.add('add', x + 13, y);
-  b.wire(dry, d, sum);
-  b.wire(wet, w, [sum, 'b']);
-  b.wire(k, rest, [d, 'b']);
-  b.wire(k, [w, 'b']);
-  return sum;
-};
-
-const drive = effect('drive', (b) => {
-  const i = b.input('in', 0, 0);
-  const push = b.add('multiply', 20, 0);
-  const shape = b.add('curve', 28, 0, { f: 'tanh(x)', n: { xmin: -10, xmax: 10, size: 4096 }, s: { outside: 'hold' } });
-  const tone = b.add('smooth', 48, 0, { s: { unit: 'Hz' } });
-  b.wire(i, push, shape, tone);
-  b.wire(b.slider('drive', 0.5, '1+99*x^2', [1, 100], 1, 10), [push, 'b']);
-  b.wire(b.slider('tone', 0.6, '200+11800*x^2', [200, 12000], 28, 10), [tone, 'amount']);
-  b.output(level(b, tone, 0.45, 76), 83, 0);
+/** Two gain stages: a soft one that leans to one side, like a valve, into a harder one. */
+const drive = effect('drive', 'shape', 14, (w) => {
+  const x = w.input();
+  const gain = w.slider('gain', 0.5);
+  const bite = w.knob(w.slider('bite', 0.4), 'x');
+  const warmth = w.knob(w.slider('warmth', 0.45), '1.4*x');
+  const tone = w.knob(w.slider('tone', 0.55), '900*14^x', 'Hz');
+  // More gain needs less bass going in, or it turns to mud.
+  const tight = w.high(x, w.knob(gain, '40+280*x', ''));
+  const one = w.shape(w.mul(tight, w.knob(gain, '3*70^x', 'x')), '(tanh(x+0.35)-tanh(0.35))/1.1', { from: -16, to: 16, size: 8192, quality: '4x', outside: 'hold' });
+  const clean = w.high(one, 25);
+  const two = w.shape(w.mul(w.low(clean, 6500), 2.6), 'x/(1+abs(x)^3)^(1/3)', { from: -6, to: 6, size: 4096, quality: '4x', outside: 'hold' });
+  const both = w.fade(clean, w.mul(two, 0.85), bite);
+  const body = w.add(both, w.mul(w.low(both, 190), warmth));
+  const out = w.low(w.low(w.high(body, 25), tone), tone);
+  // Keeps the loudness steady as the gain goes up.
+  w.output(level(w, w.mul(out, w.knob(gain, '0.105+0.475*exp(-4.2*x)')), 1));
 });
 
-const fold = effect('fold', (b) => {
-  const i = b.input('in', 0, 0);
-  const push = b.add('multiply', 20, 0);
-  const shape = b.add('curve', 28, 0, { f: 'sin(x)', n: { xmin: -40, xmax: 40, size: 8192 }, s: { outside: 'wrap' } });
-  b.wire(i, push, shape);
-  b.wire(b.slider('fold', 0.4, '1+79*x^2', [1, 80], 1, 10), [push, 'b']);
-  b.output(level(b, shape, 0.4, 54), 61, 0);
+/** Flat out: a hard, lopsided clip with an octave above, a gate, and a scooped tone control. */
+const fuzz = effect('fuzz', 'shape', 4, (w) => {
+  const x = w.input();
+  const sustain = w.knob(w.slider('sustain', 0.6), '15*80^x', 'x');
+  const octave = w.knob(w.slider('octave', 0.15), 'x');
+  const gate = w.map(w.slider('gate', 0.25), '0.0002*800^x');
+  const tone = w.knob(w.slider('tone', 0.45), 'x');
+  const thin = w.high(x, 70);
+  const flat = w.shape(w.add(w.mul(thin, sustain), 0.25), 'max(-0.75,min(1,1.1*x))+0.04*tanh(x)', { from: -20, to: 20, size: 16384, quality: '4x', outside: 'hold' });
+  const wave = w.high(flat, 30);
+  const up = w.high(w.shape(w.low(wave, 3000), '1.5*abs(x)', { quality: '4x' }), 120);
+  const both = w.fade(wave, up, octave);
+  // Below the crossover on one side, above it on the other: the middle drops out between them.
+  const scooped = w.fade(w.mul(w.low(both, 420), 1.5), w.mul(w.high(both, 1100), 1.1), tone);
+  const open = w.slow(w.above(w.follow(thin, 1, 120), gate), 6);
+  w.output(level(w, w.mul(w.low(scooped, 7000), open), 0.2));
 });
 
-const crush = effect('crush', (b) => {
-  const i = b.input('in', 0, 0);
-  const hold = b.add('hold', 22, 0);
-  const up = b.add('multiply', 36, 0);
-  const round = b.add('curve', 44, 0, { f: 'round(x)', n: { xmin: -64, xmax: 64, ymin: -64, ymax: 64, size: 16384 }, s: { outside: 'hold' } });
-  const down = b.add('multiply', 66, 0);
-  b.wire(i, hold, up, round, down);
-  const rate = b.slider('rate', 0.45, '300+23700*x^2', [300, 24000], -10, 10);
-  const clock = b.add('ramp', 13, 10);
-  const half = b.add('compare', 20, 11, { n: { b: 0.5 } });
-  b.wire(rate, clock, half, [hold, 'trigger']);
-  const steps = b.slider('grit', 0.4, '64-62*sqrt(x)', [2, 64], 26, 18);
-  const inverse = b.add('curve', 53, 18, { f: '1/x', n: { xmin: 2, xmax: 64, ymin: 0, ymax: 0.5 }, s: { outside: 'hold' } });
-  b.wire(steps, [up, 'b']);
-  b.wire(steps, inverse, [down, 'b']);
-  b.output(down, 73, 0);
+/** The wave is folded back on itself, over and over. */
+const fold = effect('fold', 'shape', 28, (w) => {
+  const x = w.input();
+  const amount = w.slider('fold', 0.45);
+  const skew = w.knob(w.slider('skew', 0.2), '1.4*x');
+  const tone = w.knob(w.slider('tone', 0.6), '700*17^x', 'Hz');
+  const k = w.slow(w.slider('mix', 0.85), 25);
+  const bent = w.shape(w.add(w.mul(w.high(x, 60), w.knob(amount, '2.5*28^x', 'x')), skew), 'sin(x)', { from: -31.4159265, to: 31.4159265, size: 16384, quality: '4x', outside: 'wrap' });
+  const wet = w.mul(w.low(w.low(w.high(bent, 25), tone), 11000), w.knob(amount, '0.3*exp(-1.3*x)+0.03'));
+  w.output(level(w, w.mix(x, wet, k), 1));
 });
 
-const ring = effect('ring', (b) => {
-  const i = b.input('in', 0, 0);
-  const times = b.add('multiply', 34, 8);
-  b.wire(i, times);
-  const osc = b.add('ramp', 20, 18);
-  const sine = b.add('curve', 28, 18, { f: 'sin(2*pi*x)', n: { xmin: 0, size: 4096 } });
-  b.wire(b.slider('pitch', 0.4, '20+2980*x^3', [20, 3000], -3, 18), osc, sine, [times, 'b']);
-  b.output(mix(b, i, times, 0.7, 60, 0), 79, 0);
+// --- Dynamics and tone ----------------------------------------------------------
+
+/** Evens out loud and quiet. Blend some of the untouched sound back in to keep the pick. */
+const squeeze = effect('squeeze', 'motion', 44, (w) => {
+  const x = w.input();
+  const amount = w.slider('squeeze', 0.5);
+  const attack = w.map(w.slider('attack', 0.35), '0.3*200^x', 'ms');
+  const release = w.map(w.slider('release', 0.45), '30*30^x', 'ms');
+  const k = w.slow(w.slider('blend', 0.85), 25);
+  const drive = w.knob(amount, '2*40^x');
+  const env = w.follow(w.high(x, 90), attack, release);
+  const down = w.shape(w.mul(env, drive), 'max(1,x)^(-0.82)', { from: 0, to: 64, size: 16384, outside: 'hold' });
+  const wet = w.mul(w.mul(x, down), w.knob(amount, '1.1*7^x'));
+  // A soft ceiling, so a hard pick against a slow attack doesn't jump out.
+  w.output(level(w, w.fade(x, w.shape(wet, '0.9*tanh(x/0.9)', { from: -4, to: 4, size: 4096, quality: '2x', outside: 'hold' }), k), 1));
 });
 
-const tremolo = effect('tremolo', (b) => {
-  const i = b.input('in', 0, 0);
-  const times = b.add('multiply', 52, 0);
-  b.wire(i, times);
-  const osc = b.add('ramp', 20, 10);
-  const dip = b.add('curve', 28, 10, { f: '0.5*cos(2*pi*x)-0.5', n: { xmin: 0 } });
-  const deep = b.add('multiply', 36, 10);
-  const one = b.add('add', 43, 10, { n: { b: 1 } });
-  b.wire(b.slider('speed', 0.45, '0.3+17.7*x^2', [0.3, 18], -3, 10), osc, dip, deep, one, [times, 'b']);
-  b.wire(b.slider('depth', 0.75, 'x', [0, 1], 16, 20), [deep, 'b']);
-  b.output(times, 59, 0);
+const eq = effect('eq', 'response', 50, (w) => {
+  const x = w.input();
+  const band = (name: string) => w.knob(w.slider(name, 0.5), '10^((x-0.5)*36/20)', 'dB');
+  const [lows, middle, highs] = [band('low'), band('mid'), band('high')];
+  const bottom = w.low(w.low(x, 260), 260);
+  const top = w.high(w.high(x, 2300), 2300);
+  const between = w.sub(w.sub(x, bottom), top);
+  w.output(level(w, w.sum(w.mul(bottom, lows), w.mul(between, middle), w.mul(top, highs)), 1));
 });
 
-/** Two one-sample loops: a state variable low-pass whose edge can ring. */
-const filter = effect('filter', (b) => {
-  const i = b.input('in', 0, 0);
-  const less = b.add('add', 22, 0);
-  const high = b.add('add', 30, 0);
-  const f2 = b.add('multiply', 38, 0);
-  const band = b.add('add', 46, 0);
-  const f1 = b.add('multiply', 56, 0);
-  const low = b.add('add', 64, 0);
-  const minus = b.add('multiply', 42, -8, { flip: true, n: { b: -1 } });
-  const damp = b.add('multiply', 38, 8, { flip: true });
-  b.wire(i, less, high, f2, band);
-  b.wire(f1, low);
-  b.wire(low, minus, [less, 'b']);
-  b.wire(damp, [high, 'b']);
-  const edge = b.slider('cutoff', 0.5, '2*sin(pi*(60+6940*x^2)/48000)', [0, 1], 14, 18);
-  b.wire(edge, [f2, 'b']);
-  b.wire(edge, [f1, 'b']);
-  b.wire(b.slider('ring', 0.4, '1.3*x-1.4', [-1.4, 0], 14, 26), [damp, 'b']);
-  // These close the loops, so they carry the one-sample delays.
-  b.wire(band, f1);
-  b.wire(band, damp);
-  b.wire(band, [band, 'b']);
-  b.wire(low, [low, 'b']);
-  b.output(low, 72, 0);
+/** Takes the pick away: each note fades in. */
+const swell = effect('swell', 'motion', 56, (w) => {
+  const x = w.input();
+  const sense = w.map(w.slider('sense', 0.5), '0.12*0.01^x');
+  const rise = w.map(w.slider('rise', 0.3), '40*50^x', 'ms');
+  const pick = w.slow(w.slider('pick', 0), 25);
+  // A new pick is louder than the sound was a moment ago. That shuts the door, and it opens again slowly.
+  const env = w.follow(x, 1, 60);
+  const picked = w.above(env, w.add(w.mul(w.slow(env, 45), 1.35), 0.004));
+  const door = w.above(env, sense);
+  const want = w.mul(door, w.shape(picked, '1-x', { from: 0, size: 2 }));
+  const gate = w.slow(want, 0);
+  w.plug(w.fade(w.fade(40, rise, w.above(want, gate)), 3, picked), { ...gate, input: 'amount' });
+  // The sound waits 5 ms, so the door is already shut when the pick arrives.
+  const late = w.delay(x, 240, 240);
+  const swelled = w.mul(late, w.shape(gate, 'x^1.6', { from: 0, size: 512, outside: 'hold' }));
+  w.output(level(w, w.fade(w.mul(swelled, 3), late, pick), 1));
 });
 
-const wah = effect('wah', (b) => {
-  const i = b.input('in', 0, 0);
-  const inner = b.use(filter, 58, 0);
-  b.wire(i, b.port(inner, 'in'));
-  const size = b.add('curve', 6, 12, { f: 'abs(x)' });
-  const slow = b.add('smooth', 14, 12, { n: { amount: 35 } });
-  const sense = b.add('multiply', 24, 12);
-  const base = b.add('add', 42, 12);
-  b.wire(i, size, slow, sense, base, b.port(inner, 'cutoff'));
-  b.wire(b.slider('sense', 0.5, '14*x^2', [0, 14], 4, 22), [sense, 'b']);
-  b.wire(b.slider('from', 0.25, '0.7*x', [0, 0.7], 26, 22), [base, 'b']);
-  const ringing = b.slider('ring', 0.75, 'x', [0, 1], 34, 30, 0);
-  b.wire(ringing, b.port(inner, 'ring'));
-  b.output(inner, 69, 0);
+/** Low, band or high pass and everything between, with an edge that sings and follows your playing. */
+const filter = effect('filter', 'response', 38, (w) => {
+  const x = w.input();
+  const cutoff = w.slow(w.slider('cutoff', 0.55), 30);
+  const ring = w.knob(w.slider('ring', 0.45), '1.45-1.38*sqrt(x)');
+  const morph = w.slow(w.slider('shape', 0), 25);
+  const reach = w.knob(w.slider('follow', 0.25), '6*x^2');
+  const moved = w.add(cutoff, w.mul(w.follow(x, 6, 160), reach));
+  const edge = w.map(moved, '2*sin(pi*70*100^x/48000)', '');
+  const f = w.svf(w.shape(x, 'tanh(1.5*x)/1.5', { from: -4, to: 4, size: 2048, quality: '2x', outside: 'hold' }), edge, ring);
+  const part = (text: string) => w.shape(morph, text, { from: 0, size: 513, outside: 'hold' });
+  const out = w.sum(w.mul(f.low, part('max(0,1-2*x)')), w.mul(f.band, part('1-abs(2*x-1)')), w.mul(f.high, part('max(0,2*x-1)')));
+  w.output(level(w, w.shape(out, 'tanh(x)', { from: -4, to: 4, size: 2048, outside: 'hold' }), 1.05));
 });
 
-const delay = effect('delay', (b) => {
-  const i = b.input('in', 0, 0);
-  const back = b.add('add', 20, 8);
-  const line = b.add('delay', 32, 8, { n: { max: 36000 }, s: { interp: 'linear', unit: 'ms' } });
-  const dark = b.add('smooth', 36, 16, { flip: true, s: { unit: 'Hz' } });
-  const again = b.add('multiply', 26, 16, { flip: true });
-  const wet = b.add('multiply', 52, 8);
-  const sum = b.add('add', 60, 0);
-  b.wire(i, sum);
-  b.wire(i, back, line, wet, [sum, 'b']);
-  b.wire(line, dark, again, [back, 'b']);
-  b.wire(b.slider('time', 0.65, '20+730*x^2', [20, 750], 6, 38, 150), [line, 'time']);
-  b.wire(b.slider('repeats', 0.5, '0.95*x', [0, 0.95], 4, 24), [again, 'b']);
-  b.wire(b.slider('tone', 0.5, '300+9700*x^2', [300, 10000], 18, 31), [dark, 'amount']);
-  b.wire(b.slider('mix', 0.5, 'x', [0, 1], 36, 24), [wet, 'b']);
-  b.output(sum, 67, 0);
+/** Two resonances moving together, the way a mouth does, opened by how hard you play. */
+const wah = effect('wah', 'response', 32, (w) => {
+  const x = w.input();
+  const sense = w.knob(w.slider('sense', 0.5), '30*x^2');
+  const start = w.slow(w.slider('from', 0.15), 25);
+  const throat = w.knob(w.slider('throat', 0.55), '0.9-0.8*x');
+  const speed = w.map(w.slider('speed', 0.4), '20*25^x', 'ms');
+  const k = w.slow(w.slider('mix', 0.9), 25);
+  const mouth = w.shape(w.add(start, w.mul(w.follow(x, 9, speed), sense)), 'tanh(x)', { from: 0, to: 3, outside: 'hold' });
+  const one = w.svf(x, w.map(mouth, '2*sin(pi*280*5^x/48000)'), throat);
+  const two = w.svf(x, w.map(mouth, '2*sin(pi*850*3.4^x/48000)'), throat);
+  const wet = w.shape(w.add(w.mul(one.band, 1.3), w.mul(two.band, 0.75)), 'tanh(x)', { from: -4, to: 4, size: 2048, outside: 'hold' });
+  w.output(w.mix(x, w.mul(wet, 0.95), k));
 });
 
-const reverb = effect('reverb', (b) => {
-  const i = b.input('in', 0, 0);
-  const quiet = b.add('multiply', 22, 8, { n: { b: 0.3 } });
-  b.wire(i, quiet);
-  const size = b.slider('size', 0.6, '0.7+0.28*x', [0.7, 0.98], 4, 78);
-  const tone = b.slider('tone', 0.5, '500+9500*x^2', [500, 10000], 4, 86);
-  const combs = [1557, 1617, 1491, 1422].map((time, k) => {
-    const y = 8 + k * 17;
-    const a = b.add('add', 30, y);
-    const d = b.add('delay', 41, y, { n: { time, max: time } });
-    const s = b.add('smooth', 45, y + 8, { flip: true, s: { unit: 'Hz' } });
-    const g = b.add('multiply', 36, y + 8, { flip: true });
-    b.wire(quiet, a, d, s, g, [a, 'b']);
-    b.wire(size, [g, 'b']);
-    b.wire(tone, [s, 'amount']);
-    return d;
+// --- Movement ---------------------------------------------------------------------
+
+/** Six all-pass stages swept together, fed back through a soft clip. */
+const phaser = effect('phaser', 'response', 262, (w) => {
+  const x = w.input();
+  const turn = w.ramp(w.map(w.slider('speed', 0.35), '0.04*150^x', 'Hz'));
+  const depth = w.knob(w.slider('depth', 0.65), '0.5*x');
+  const centre = w.slow(w.slider('centre', 0.45), 30);
+  const swirl = w.knob(w.slider('swirl', 0.5), '0.88*x');
+  const k = w.slow(w.slider('mix', 0.5), 25);
+  const a = w.map(w.add(centre, w.mul(w.sine(turn), depth)), '(tan(pi*120*30^x/48000)-1)/(tan(pi*120*30^x/48000)+1)');
+  const into = w.add(x, 0);
+  let y: Node = into;
+  for (let i = 0; i < 6; i++) y = w.allpass(y, a);
+  w.plug(w.mul(w.shape(w.high(y, 45), 'tanh(x)', { from: -3, to: 3, outside: 'hold' }), swirl), { ...into, input: 'b' });
+  w.output(w.mul(w.mix(x, y, k), 1.0));
+});
+
+/** A very short delay swept against the dry sound. The regen slider goes both ways from its middle. */
+const flanger = effect('flanger', 'response', 274, (w) => {
+  const x = w.input();
+  const turn = w.ramp(w.map(w.slider('speed', 0.25), '0.03*150^x', 'Hz'));
+  const depth = w.knob(w.slider('depth', 0.7), '0.48*x');
+  const centre = w.slow(w.slider('centre', 0.45), 40);
+  const regen = w.knob(w.slider('regen', 0.75), '1.84*(x-0.5)');
+  const k = w.slow(w.slider('mix', 0.5), 25);
+  const time = w.map(w.add(centre, w.mul(w.sine(turn), depth)), '0.12*90^x', 'ms');
+  const into = w.add(x, 0);
+  const line = w.delay(into, time, 640, 'ms', 'cubic');
+  w.plug(w.mul(w.shape(w.high(line, 90), 'tanh(x)', { from: -3, to: 3, outside: 'hold' }), regen), { ...into, input: 'b' });
+  w.output(w.mul(w.mix(x, line, k), 0.95));
+});
+
+/** Three voices, a third of a turn apart, each with a slower drift of its own. */
+const chorus = effect('chorus', 'motion', 286, (w) => {
+  const x = w.input();
+  const speed = w.map(w.slider('speed', 0.35), '0.08*60^x', 'Hz');
+  const depth = w.knob(w.slider('depth', 0.45), '3.2*x', 'ms');
+  const tone = w.knob(w.slider('tone', 0.65), '1500*8^x', 'Hz');
+  const k = w.slow(w.slider('mix', 0.5), 25);
+  const [turn, drift] = [w.ramp(speed), w.ramp(w.mul(speed, 0.37))];
+  const line = w.high(x, 110); // the low notes stay still
+  const voices = [0, 1 / 3, 2 / 3].map((t, i) => {
+    const sway = w.add(w.mul(w.sine(turn, Number(t.toFixed(4))), 0.7), w.mul(w.sine(drift, Number((t * 0.8 + 0.1).toFixed(4))), 0.3));
+    return w.delay(line, w.add(w.mul(sway, depth), 7 + i * 3.7), 960, 'ms', 'cubic');
   });
-  const s3 = b.add('add', 54, 42);
-  const s2 = b.add('add', 59, 25);
-  const s1 = b.add('add', 64, 8);
-  b.wire(combs[2]!, s3, [s2, 'b']);
-  b.wire(combs[3]!, [s3, 'b']);
-  b.wire(combs[1]!, s2, [s1, 'b']);
-  b.wire(combs[0]!, s1);
-  let from = s1;
-  [556, 225].forEach((time, k) => {
-    const x = 71 + k * 32;
-    const v = b.add('add', x, 8);
-    const d = b.add('delay', x + 10, 8, { n: { time, max: time } });
-    const y = b.add('add', x + 23, 8);
-    const g1 = b.add('multiply', x + 9, 15, { flip: true, n: { b: 0.5 } });
-    const g2 = b.add('multiply', x + 11, 21, { n: { b: -0.5 } });
-    b.wire(from, v, d, y);
-    b.wire(d, g1, [v, 'b']);
-    b.wire(v, g2, [y, 'b']);
-    from = y;
-  });
-  const wet = b.add('multiply', 134, 8);
-  const sum = b.add('add', 142, 0);
-  b.wire(from, wet, [sum, 'b']);
-  b.wire(i, sum);
-  b.wire(b.slider('mix', 0.45, 'x', [0, 1], 114, 28), [wet, 'b']);
-  b.output(sum, 149, 0);
+  w.output(w.mix(x, w.mul(w.low(w.sum(...voices), tone), 0.62), k));
 });
 
-const chorus = effect('chorus', (b) => {
-  const i = b.input('in', 0, 0);
-  const line = b.add('delay', 52, 8, { n: { max: 1000 }, s: { interp: 'cubic' } });
-  b.wire(i, line);
-  const osc = b.add('ramp', 20, 18);
-  const sine = b.add('curve', 28, 18, { f: 'sin(2*pi*x)', n: { xmin: 0 } });
-  const deep = b.add('multiply', 36, 18);
-  const base = b.add('add', 43, 18, { n: { b: 420 } });
-  b.wire(b.slider('speed', 0.35, '0.05+5.95*x^2', [0.05, 6], -3, 18), osc, sine, deep, base, [line, 'time']);
-  b.wire(b.slider('depth', 0.45, '400*x^2', [0, 400], 16, 28), [deep, 'b']);
-  b.output(mix(b, i, line, 0.5, 78, 0), 97, 0);
+/** From a gentle sine to a hard chop. Harmonic moves the lows and highs in opposite directions. */
+const tremolo = effect('tremolo', 'motion', 250, (w) => {
+  const x = w.input();
+  const turn = w.ramp(w.map(w.slider('speed', 0.5), '0.5*40^x', 'Hz'));
+  const depth = w.knob(w.slider('depth', 0.7), 'x');
+  const hard = w.knob(w.slider('chop', 0.2), '0.6*20^x');
+  const harmonic = w.slow(w.slider('harmonic', 0), 25);
+  const wave = w.slow(w.mul(w.shape(w.mul(w.sine(turn), hard), 'tanh(x)', { from: -12, to: 12, size: 4096 }), w.shape(hard, '1/tanh(x)', { from: 0.6, to: 12, size: 4096, outside: 'hold' })), 1.2);
+  const dip = (v: Node) => w.shape(w.mul(w.add(v, -1), w.mul(depth, 0.5)), '1+x', { from: -1, to: 0, size: 2 });
+  const lows = w.low(x, 750);
+  const split = w.add(w.mul(lows, dip(wave)), w.mul(w.sub(x, lows), dip(w.neg(wave))));
+  w.output(level(w, w.fade(w.mul(x, dip(wave)), split, harmonic), 1.35));
 });
 
-const volume = effect('volume', (b) => {
-  const i = b.input('in', 0, 0);
-  const v = b.add('multiply', 20, 0);
-  b.wire(i, v);
-  b.wire(b.slider('level', 0.5, '4*x^2', [0, 4], 1, 10), [v, 'b']);
-  b.output(v, 27, 0);
+// --- Worn out --------------------------------------------------------------------
+
+/** A tired tape machine: slow drift, fast flutter, softened peaks, dull highs, hiss and dropouts. */
+const tape = effect('tape', 'motion', 330, (w) => {
+  const x = w.input();
+  const wow = w.knob(w.slider('wow', 0.4), '2.6*x^1.5', 'ms');
+  const flutter = w.knob(w.slider('flutter', 0.35), '0.16*x^1.5', 'ms');
+  const age = w.slider('age', 0.45);
+  const hiss = w.knob(w.slider('hiss', 0.2), '0.03*x^2');
+  const drift = w.add(w.mul(w.sine(w.ramp(0.55)), 0.6), w.mul(w.wander(11, 1.3, 260), 0.8));
+  const shake = w.add(w.mul(w.sine(w.ramp(6.3)), 0.7), w.mul(w.sine(w.ramp(10.9)), 0.4));
+  const time = w.sum(w.mul(drift, wow), w.mul(shake, flutter), 6);
+  const pushed = w.mul(w.delay(x, time, 720, 'ms', 'cubic'), w.knob(age, '1.4*4^x'));
+  const soft = w.mul(w.high(w.shape(w.add(pushed, 0.08), 'tanh(x)', { from: -8, to: 8, size: 4096, quality: '4x', outside: 'hold' }), 18), w.knob(age, '0.75*3.1^(-x)+0.02'));
+  const edge = w.knob(age, '15000*0.14^x', 'Hz');
+  const dull = w.low(w.low(w.high(soft, w.knob(age, '20+130*x')), edge), edge);
+  // Now and then the tape lifts off the head.
+  const lift = w.shape(w.wander(29, 2.3, 70), '1-max(0,x-0.45)*1.6', { from: -1, to: 1 });
+  const worn = w.mul(dull, w.fade(1, lift, w.slow(age, 25)));
+  w.output(level(w, w.add(worn, w.mul(w.low(w.high(w.noise(5), 900), 7000), hiss)), 1));
 });
 
-// Movers give a value from 0 to 1, to turn other blocks' sliders.
-
-const lfo = effect('lfo', (b) => {
-  const osc = b.add('ramp', 20, 0);
-  const sine = b.add('curve', 28, 0, { f: '0.5*sin(2*pi*x)', n: { xmin: 0 } });
-  const deep = b.add('multiply', 38, 0);
-  const sum = b.add('add', 46, 0);
-  b.wire(b.slider('speed', 0.35, '0.05+11.95*x^2', [0.05, 12], -3, 0), osc, sine, deep, sum);
-  b.wire(b.slider('amount', 0.5, 'x', [0, 1], 18, 10), [deep, 'b']);
-  b.wire(b.slider('around', 0.5, 'x', [0, 1], 26, 18), [sum, 'b']);
-  b.output(sum, 53, 0);
+/** Too few samples and too few steps, with a clock you can make unsteady. */
+const crush = effect('crush', 'shape', 342, (w) => {
+  const x = w.input();
+  const rate = w.knob(w.slider('rate', 0.55), '250*90^x', 'Hz');
+  const steps = w.knob(w.slider('grit', 0.45), '90*0.022^x+1');
+  const loose = w.knob(w.slider('jitter', 0.1), '0.9*x');
+  const tone = w.knob(w.slider('tone', 0.7), '700*20^x', 'Hz');
+  const k = w.slow(w.slider('mix', 1), 25);
+  const clock = w.above(w.ramp(w.mul(rate, w.add(w.mul(w.wander(3, 900, 0), loose), 1))), 0.5);
+  const held = w.hold(w.mul(x, 2), clock);
+  const rough = w.mul(w.shape(w.mul(held, steps), 'round(x)', { from: -128, to: 128, size: 32768, outside: 'hold' }), w.shape(steps, '1/x', { from: 1, to: 92, size: 8192, outside: 'hold' }));
+  w.output(w.mix(x, w.mul(w.low(w.low(rough, tone), tone), 0.52), k));
 });
 
-const follow = effect('follow', (b) => {
-  const i = b.input('in', 0, 0);
-  const size = b.add('curve', 8, 0, { f: 'abs(x)' });
-  const slow = b.add('smooth', 30, 0);
-  const sense = b.add('multiply', 48, 0);
-  const cap = b.add('curve', 56, 0, { f: 'min(x,1)', n: { xmin: 0, ymin: 0, xmax: 2 }, s: { outside: 'hold' } });
-  b.wire(i, size, slow, sense, cap);
-  b.wire(b.slider('slowness', 0.35, '2+498*x^2', [2, 500], 11, 10), [slow, 'amount']);
-  b.wire(b.slider('sense', 0.5, '40*x^2', [0, 40], 29, 18), [sense, 'b']);
-  b.output(cap, 64, 0);
+/** Multiplied by a tone that can grow edges and be pushed by your playing. */
+const ring = effect('ring', 'motion', 318, (w) => {
+  const x = w.input();
+  const pitch = w.knob(w.slider('pitch', 0.45), '15*220^x', 'Hz');
+  const edge = w.knob(w.slider('edge', 0.15), '1+9*x^2');
+  const push = w.knob(w.slider('push', 0.1), '14*x^2');
+  const k = w.slow(w.slider('mix', 0.7), 25);
+  const hz = w.mul(pitch, w.add(w.mul(w.follow(x, 4, 180), push), 1));
+  const tone = w.shape(w.mul(w.sine(w.ramp(hz)), edge), 'tanh(x)', { from: -10, to: 10, size: 4096, quality: '2x', outside: 'hold' });
+  w.output(w.mix(x, w.mul(w.low(w.mul(w.high(x, 60), tone), 9000), 1.6), k));
 });
 
-const random = effect('random', (b) => {
-  const noise = b.add('noise', 28, 0);
-  const pick = b.add('hold', 36, 0);
-  const osc = b.add('ramp', 20, 10);
-  const half = b.add('compare', 28, 11, { n: { b: 0.5 } });
-  const slow = b.add('smooth', 56, 0);
-  const deep = b.add('multiply', 66, 0);
-  const sum = b.add('add', 74, 0);
-  b.wire(noise, pick, slow, deep, sum);
-  b.wire(b.slider('speed', 0.4, '0.2+19.8*x^2', [0.2, 20], -3, 10), osc, half, [pick, 'trigger']);
-  b.wire(b.slider('glide', 0.3, '1000*x^2', [0, 1000], 37, 18), [slow, 'amount']);
-  b.wire(b.slider('amount', 0.5, '0.5*x', [0, 0.5], 47, 26), [deep, 'b']);
-  b.wire(b.slider('around', 0.5, 'x', [0, 1], 55, 34), [sum, 'b']);
-  b.output(sum, 81, 0);
+// --- Space ------------------------------------------------------------------------
+
+/** Every repeat goes round through tape-like wear, so it can feed back past 100% and hold instead of exploding. */
+const delay = effect('delay', 'echo', 206, (w) => {
+  const x = w.input();
+  const time = w.knob(w.slider('time', 0.62), '40*18^x', 'ms', 180);
+  const again = w.knob(w.slider('repeats', 0.45), '1.08*x', '%');
+  const colour = w.slider('colour', 0.45);
+  const wobble = w.knob(w.slider('wobble', 0.25), '1.6*x^2', 'ms');
+  const wet = w.knob(w.slider('mix', 0.4), '1.2*x', '%');
+  const sway = w.add(w.mul(w.sine(w.ramp(0.71)), 0.7), w.mul(w.wander(17, 1.7, 300), 0.7));
+  const into = w.add(x, 0);
+  const line = w.delay(into, w.add(time, w.mul(sway, wobble)), 35000, 'ms', 'cubic');
+  const edge = w.knob(colour, '12000*0.09^x', 'Hz');
+  const worn = w.low(w.high(line, w.knob(colour, '25+330*x^2')), edge);
+  const back = w.shape(w.mul(worn, again), '0.8*tanh(x/0.8)', { from: -4, to: 4, size: 4096, quality: '2x', outside: 'hold' });
+  w.plug(back, { ...into, input: 'b' });
+  // Steps back while you play, and comes forward in the gaps.
+  const duck = w.shape(w.follow(x, 8, 260), '1/(1+3*x)', { from: 0, outside: 'hold' });
+  w.output(w.add(x, w.mul(w.mul(worn, duck), wet)));
 });
 
-export const EFFECTS: Saved[] = [drive, fold, filter, wah, delay, reverb, chorus, tremolo, crush, ring, volume];
+/** Your playing in slices, each one backwards. */
+const reverse = effect('reverse', 'echo', 214, (w) => {
+  const x = w.input();
+  const size = w.slider('size', 0.5);
+  const again = w.knob(w.slider('repeats', 0.3), '0.9*x', '%');
+  const tone = w.knob(w.slider('tone', 0.6), '900*12^x', 'Hz');
+  const k = w.slow(w.slider('mix', 0.7), 25);
+  const span = w.map(size, '120*4^x', 'ms');
+  const into = w.add(w.mul(w.high(x, 50), 0.5), 0);
+  // Reading twice as fast as the sound arrives, in the other direction.
+  const back = w.low(w.heads(into, w.map(size, '2000/(120*4^x)'), span, 23600, 'int16'), tone);
+  w.plug(w.shape(w.mul(back, again), '0.7*tanh(x/0.7)', { from: -3, to: 3, size: 2048, outside: 'hold' }), { ...into, input: 'b' });
+  w.output(w.mix(x, w.mul(back, 2.3), k));
+});
+
+/** Two heads chase each other round a short loop. Detune adds a second pair slightly apart. */
+const pitch = effect('pitch', 'motion', 196, (w) => {
+  const x = w.input();
+  const steps = w.map(w.slider('pitch', 0), 'round(24*x-12)', 'st');
+  const detune = w.map(w.slider('detune', 0.2), '0.35*x', 'st');
+  const grain = w.map(w.slider('grain', 0.45), '18*6^x', 'ms');
+  const tone = w.knob(w.slider('tone', 0.7), '900*13^x', 'Hz');
+  const k = w.slow(w.slider('mix', 0.5), 25);
+  const per = w.shape(grain, '1000/x', { from: 18, to: 108, size: 4096, outside: 'hold' });
+  const voice = (st: Node) => w.heads(x, w.mul(w.shape(st, '1-2^(x/12)', { from: -13, to: 13, size: 4096 }), per), grain, 5300);
+  const both = w.add(voice(w.add(steps, detune)), voice(w.sub(steps, detune)));
+  w.output(w.mix(x, w.mul(w.low(both, tone), 0.75), k));
+});
+
+/** Eight lines feeding each other, their lengths slowly moving, so the tail blooms instead of ringing. */
+const reverb = effect('reverb', 'echo', 184, (w) => {
+  const x = w.input();
+  const size = w.slow(w.slider('decay', 0.5), 40);
+  const tone = w.knob(w.slider('tone', 0.55), '1100*10^x', 'Hz');
+  const motion = w.knob(w.slider('motion', 0.4), '26*x');
+  const far = w.knob(w.slider('distance', 0.2), '140*x^1.5', 'ms', 150);
+  const wet = w.knob(w.slider('mix', 0.4), '1.5*x^1.3', '%');
+  let y: Node = w.delay(w.high(x, 90), w.add(far, 0.05), 6800, 'ms', 'linear');
+  for (const [n, g] of [[142, 0.75], [107, 0.75], [379, 0.625], [277, 0.625]] as const) y = w.diffuse(y, n, g);
+  // Longer tails pile up, so they are turned down a little to sit at the same loudness.
+  w.output(w.add(x, w.mul(w.mul(w.hall(w.mul(y, 0.35), size, tone, motion), w.map(size, '1.35-0.9*x')), wet)));
+});
+
+/** A reverb that climbs an octave every time round. */
+const shimmer = effect('shimmer', 'echo', 174, (w) => {
+  const x = w.input();
+  const size = w.slow(w.slider('decay', 0.65), 40);
+  const climb = w.knob(w.slider('shimmer', 0.5), '0.75*x', '%');
+  const tone = w.knob(w.slider('tone', 0.5), '1300*8^x', 'Hz');
+  const wet = w.knob(w.slider('mix', 0.45), '1.5*x^1.3', '%');
+  const into = w.add(w.high(x, 120), 0);
+  let y: Node = into;
+  for (const [n, g] of [[151, 0.75], [337, 0.65], [463, 0.6]] as const) y = w.diffuse(y, n, g);
+  const cloud = w.hall(w.mul(y, 0.35), size, tone, null, 1.13);
+  const up = w.heads(w.low(cloud, 5000), -14.3, 70, 3500);
+  w.plug(w.shape(w.mul(w.high(up, 200), climb), '0.6*tanh(x/0.6)', { from: -3, to: 3, size: 2048, outside: 'hold' }), { ...into, input: 'b' });
+  const held = w.shape(w.mul(cloud, w.map(size, '1.4-0.95*x')), 'tanh(x)', { from: -5, to: 5, size: 4096, outside: 'hold' });
+  w.output(w.add(x, w.mul(held, wet)));
+});
+
+// --- Movers: 0 to 1, to turn other blocks' sliders ------------------------------------
+
+/** Sine, through triangle-like, to square. */
+const lfo = effect('lfo', 'mover', 140, (w) => {
+  const wave = w.sine(w.ramp(w.map(w.slider('speed', 0.4), '0.03*500^x', 'Hz')));
+  const hard = w.map(w.slider('edge', 0), '0.3+11*x^2');
+  const amount = w.map(w.slider('amount', 0.6), '0.5*x', '%');
+  const around = w.slider('around', 0.5);
+  const bent = w.mul(w.shape(w.mul(wave, hard), 'tanh(x)', { from: -12, to: 12, size: 4096 }), w.shape(hard, '1/tanh(x)', { from: 0.3, to: 11.3, size: 8192, outside: 'hold' }));
+  w.output(w.shape(w.add(w.mul(w.slow(bent, 2), amount), around), 'x', { from: 0, size: 2, outside: 'hold' }));
+});
+
+const follow = effect('follow', 'mover', 128, (w) => {
+  const x = w.input();
+  const sense = w.map(w.slider('sense', 0.5), '60*x^2');
+  const rise = w.map(w.slider('rise', 0.25), '1*200^x', 'ms');
+  const fall = w.map(w.slider('fall', 0.45), '20*80^x', 'ms');
+  const flip = w.slider('upside', 0);
+  const v = w.shape(w.mul(w.follow(x, rise, fall), sense), 'tanh(x)', { from: 0, to: 4, outside: 'hold' });
+  w.output(w.fade(v, w.shape(v, '1-x', { from: 0, size: 2 }), flip));
+});
+
+const random = effect('random', 'mover', 152, (w) => {
+  const glide = w.map(w.slider('glide', 0.4), '1500*x^2', 'ms');
+  const amount = w.map(w.slider('amount', 0.7), '0.5*x', '%');
+  const v = w.wander(7, w.map(w.slider('speed', 0.45), '0.1*250^x', 'Hz'), glide);
+  w.output(w.shape(w.add(w.mul(v, amount), w.slider('around', 0.5)), 'x', { from: 0, size: 2, outside: 'hold' }));
+});
+
+/** In families, as the bottom row shows them. */
+export const FAMILIES: Saved[][] = [
+  [drive, fuzz, fold], [squeeze, eq, swell, filter, wah], [phaser, flanger, chorus, tremolo], [tape, crush, ring], [delay, reverse, pitch, reverb, shimmer],
+];
+export const EFFECTS: Saved[] = FAMILIES.flat();
 export const MOVERS: Saved[] = [lfo, follow, random];
 export const nameOf = (s: Saved) => s.groups[s.group]!.name;

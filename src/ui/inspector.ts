@@ -6,6 +6,7 @@ import { blockName, cableInto, flipBlock, removeBlock, removeCable, setRoute, se
 import type { Patch } from '../model/patch';
 import type { Store } from '../store';
 import type { Selection } from './canvas';
+import { readout } from './faces';
 
 const COLUMNS = 7;
 /** The number whose digits show as soon as a block is selected. */
@@ -32,6 +33,7 @@ export function button(text: string, onTap: () => void, cls = ''): HTMLButtonEle
 export interface BarActions {
   expose: ((id: number, input: string, slider: boolean) => void) | null; // only inside a group
   power: (id: number) => void;
+  surprise: (id: number) => void;
   group: (ids: number[]) => void;
   duplicate: (ids: number[]) => void;
   mutate: (ids: number[]) => void;
@@ -208,6 +210,7 @@ export class Inspector {
   private renderGroup(p: Patch, b: Block, act: BarActions) {
     this.head(b.title!,
       button('Look inside', () => act.open(b.id), 'strong'),
+      button('Surprise me', () => act.surprise(b.id)),
       button(b.off ? 'Turn on' : 'Turn off', () => act.power(b.id)),
       button('Duplicate', () => act.duplicate([b.id])),
       button('Delete block', () => this.store.commit(removeBlock(this.store.base, b.id)), 'delete'));
@@ -225,12 +228,19 @@ export class Inspector {
       ...(act.save ? [button('Save as mine', () => act.save!(b.id))] : []));
   }
 
+  private say(id: number, key: string, v: number) {
+    const b = this.store.patch.blocks[id];
+    return readout(b && this.store.patch.groups[b.group!], key, v);
+  }
+
   private fader(id: number, key: string): HTMLElement {
     const bar = h('div', 'fader');
+    const { tint } = this.store.patch.groups[this.store.patch.blocks[id]!.group!]!;
+    if (tint !== undefined) bar.style.setProperty('--fill', `color-mix(in srgb, hsl(${tint} 72% 50%) 38%, var(--bg))`);
     const show = () => {
       const v = this.store.patch.blocks[id]?.numbers[key] ?? 0;
       bar.style.setProperty('--at', `${v * 100}%`);
-      bar.textContent = String(Math.round(v * 100));
+      bar.textContent = this.say(id, key, v);
     };
     show();
     const before = this.refresh;

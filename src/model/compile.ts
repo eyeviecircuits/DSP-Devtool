@@ -88,7 +88,7 @@ export function compilePatch(whole: Patch, book = steady): Program {
       case 'curve': {
         const size = b.numbers.size!;
         if (used + size > MAX_TABLE) { ints[at + 1] = SILENT; noMemory.push(b.id); break; }
-        ints[at + 2] = option('outside');
+        ints[at + 2] = option('outside') | option('quality') << 2;
         ints[at + 3] = size;
         floats[at + 8] = b.numbers.xmin!;
         floats[at + 9] = b.numbers.xmax!;

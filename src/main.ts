@@ -7,7 +7,7 @@ import {
   addCopy, bringIn, duplicateBlocks, expose, exposeSlider, groupBlocks, makeSeparate, renameGroup, sameness, swapGroup, takeOut, ungroup,
 } from './model/groups';
 import type { Saved } from './model/groups';
-import { EFFECTS, MOVERS, nameOf } from './model/effects';
+import { EFFECTS, FAMILIES, MOVERS, nameOf } from './model/effects';
 import { mutate } from './model/mutate';
 import type { MutateOptions } from './model/mutate';
 import {
@@ -24,6 +24,7 @@ import { PatchCanvas, stampOf } from './ui/canvas';
 import type { Stamp, View } from './ui/canvas';
 import { CurveEditor } from './ui/curve-editor';
 import { Deck } from './ui/deck';
+import { Faces, readout } from './ui/faces';
 import { Inspector, button, h } from './ui/inspector';
 import { bodyBox, portsOf, slidersOf } from './ui/geometry';
 import { drawSymbol, math } from './ui/symbols';
@@ -47,6 +48,12 @@ const pathOf = (id: number) => [...store.path, id].join('/');
 canvas.scope = (id) => player.scope.get(player.heard.get(pathOf(id)) ?? -1);
 canvas.scopeHead = () => player.scopeHead;
 player.onScope = () => canvas.redraw();
+const faces = new Faces(__BUILD__);
+faces.onReady = () => canvas.redraw();
+canvas.dress = (p, b) => {
+  const g = p.groups[b.group!];
+  return { tint: g?.tint, face: b.off ? null : faces.of(p, b, pathOf(b.id)), text: (key, v) => readout(g, key, v) };
+};
 canvas.clearArea = () => ({
   x0: 0, y0: $($('crumbs').hidden ? 'toolbar' : 'crumbs').getBoundingClientRect().bottom, x1: innerWidth,
   y1: $($('panel').hidden ? 'deck' : 'panel').getBoundingClientRect().top,
@@ -288,6 +295,7 @@ function effectStamp(saved: Saved): Stamp {
   const g = saved.groups[saved.group]!;
   const ports = portsOfGroup(g);
   return {
+    live: { tint: g.tint, text: (key, v) => readout(g, key, v) },
     sample: { ...newBlock(0, 'group', 0, 0), group: saved.group, title: g.name, ports, numbers: Object.fromEntries(ports.map((n) => [n.key, n.start])) },
     add: (p, x, y) => { const q = bringIn(p, saved, true); return addCopy(q.patch, q.group, x, y); },
     swap: (p, old) => swapGroup(p, old, saved),
@@ -306,9 +314,9 @@ function addToLine(s: Stamp) {
   const cable = out && cableInto(p, out.id, 'signal');
   if (!cable) { canvas.addAtCentre(s); return; }
   const from = p.blocks[cable.from]!;
-  const x = Math.max(snap(from.x + (from.type === 'group' ? 110 : 44) + 88 + 110), snap(out.x + 88));
+  const x = Math.max(snap(from.x + (from.type === 'group' ? 132 : 44) + 88 + 132), snap(out.x + 110));
   const made = s.add(p, x, from.y);
-  p = insertInto(moveBlock(made.patch, out.id, x + 220, from.y), made.id, cable.id);
+  p = insertInto(moveBlock(made.patch, out.id, x + 242, from.y), made.id, cable.id);
   store.commit(p);
   canvas.keepInView([made.id, out.id]);
 }
@@ -346,9 +354,11 @@ function drawPalette() {
     const make = (s: Saved, cls: string) => {
       const b = paletteButton(nameOf(s), () => effectStamp(s), null, addToLine);
       b.className = `effect ${cls}`;
+      const { tint } = s.groups[s.group]!;
+      if (tint !== undefined) b.style.setProperty('--hue', String(tint));
       return b;
     };
-    strip.append(...EFFECTS.map((s) => make(s, '')), h('span', 'gap'), ...MOVERS.map((s) => make(s, 'mover')),
+    strip.append(...FAMILIES.flatMap((f) => [...f.map((s) => make(s, '')), h('span', 'gap')]), ...MOVERS.map((s) => make(s, 'mover')),
       ...(library.length ? [h('span', 'gap')] : []), ...library.map((s) => make(s, 'own')), button('+ new', newEffect, 'effect new'));
   }
   const scroll = $('palette').querySelector('.strip')?.scrollLeft ?? 0;
@@ -406,6 +416,7 @@ inspector.actions = (id) => {
     .flatMap((k) => Object.values(k)).filter((k) => k.group === b.group).length : 0;
   return {
     expose: store.path.length && b?.type !== 'gout' ? (block, input, slider) => { store.commit((slider ? exposeSlider : expose)(store.base, block, input)); canvas.select({ kind: 'block', id: block }); } : null,
+    surprise: (block) => change({ amount: 0.6, numbers: true, cables: false, curves: false }, [block]),
     power: (block) => store.commit(switchGroup(store.base, block)),
     group: (ids) => ask('Name this group', '', (title) => {
       try {
@@ -489,10 +500,19 @@ function sync() {
   $('memory').classList.toggle('loud', over);
 }
 store.subscribe((e) => {
+  // Mid-gesture, once per frame is as often as anyone can hear or see.
+  if (e === 'preview') {
+    waiting ||= requestAnimationFrame(() => { waiting = 0; send(); });
+    return;
+  }
   sync();
-  try { player.setPatch(store.whole); } catch (err) { message((err as Error).message); }
-  if (e === 'commit') syncControls();
+  send();
+  syncControls();
 });
+let waiting = 0;
+function send() {
+  try { player.setPatch(store.whole); } catch (err) { message((err as Error).message); }
+}
 function syncControls() {
   undo.disabled = !store.canUndo;
   redo.disabled = !store.canRedo;

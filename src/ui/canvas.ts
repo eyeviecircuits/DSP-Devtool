@@ -10,6 +10,7 @@ import { bodyBox, findPort, fullBox, patchBox, portsOf, slidersOf } from './geom
 import type { Box, Point, Port } from './geometry';
 import { findBranches, moveSegment, nearestSegment, routeAll } from './routing';
 import type { Branches, Route } from './routing';
+import type { Live } from './symbols';
 import { MONO, arrow, drawExtras, drawPiece, drawSymbol, math } from './symbols';
 
 const TOUCH = 22; // half of a 44 pt target
@@ -27,7 +28,7 @@ export type Selection = { kind: 'block'; id: number; edit?: string } | { kind: '
 type Hit = { kind: 'port'; port: Port } | { kind: 'block'; id: number } | { kind: 'slider'; id: number; key: string; box: Box } | { kind: 'switch'; id: number } | { kind: 'cable'; id: number; segment: number; distance: number } | { kind: 'none' };
 
 /** Something the palette can place: a plain block, or a copy of a saved group. */
-export interface Stamp { sample: Block; swap?: (p: Patch, old: number) => { patch: Patch; id: number }; add: (p: Patch, x: number, y: number) => { patch: Patch; id: number } }
+export interface Stamp { sample: Block; live?: Live; swap?: (p: Patch, old: number) => { patch: Patch; id: number }; add: (p: Patch, x: number, y: number) => { patch: Patch; id: number } }
 export const stampOf = (type: BlockType): Stamp => ({ sample: newBlock(0, type, 0, 0), add: (p, x, y) => addBlock(p, type, x, y) });
 
 /** A cable that a dragged block would join, and which way that part of it runs. */
@@ -72,8 +73,10 @@ export class PatchCanvas {
   /** Recent output of a block as [low, high] rows of 1 ms, and where the next row goes. */
   scope: (id: number) => Float32Array | undefined = () => undefined;
   scopeHead: () => number = () => 0;
+  /** A big block's picture, colour and slider texts. */
+  dress: (p: Patch, b: Block) => Live = () => ({});
   private queued = false;
-  colors = { bg: '', grid: '', line: '', dim: '', accent: '', wave: '', fill: '' };
+  colors = { bg: '', grid: '', line: '', dim: '', accent: '', wave: '', fill: '', dark: '' };
   onColors: () => void = () => {};
 
   constructor(private el: HTMLCanvasElement, private store: Store) {
@@ -592,7 +595,7 @@ export class PatchCanvas {
       const [width, color] = [picked ? thin * 1.9 : thin, picked || this.alerts.has(b.id) || this.swap === b.id ? c.accent : c.line];
       if (b.type === 'group') {
         drawPiece(ctx, b, c, width, color, {
-          rows: this.scope(b.id), head: this.scopeHead(), legible: v.z >= 0.35,
+          rows: this.scope(b.id), head: this.scopeHead(), legible: v.z >= 0.35, ...this.dress(p, b),
           turned: (key) => {
             const from = cableInto(p, b.id, key)?.from;
             if (from === undefined) return undefined;
@@ -635,7 +638,8 @@ export class PatchCanvas {
       const at = this.toWorld(this.ghost.at);
       const b = { ...this.ghost.stamp.sample, x: snap(at.x), y: snap(at.y) };
       if (this.splice) b.flip = this.splice.left;
-      if (!this.swap) drawSymbol(ctx, p, b, c, thin, c.accent);
+      if (!this.swap && b.type === 'group') drawPiece(ctx, b, c, thin, c.accent, this.ghost.stamp.live ?? {});
+      else if (!this.swap) drawSymbol(ctx, p, b, c, thin, c.accent);
     }
     if (this.splice || this.swap) {
       const at = this.ghost?.at ?? (g.kind === 'move' ? this.pointers.get(g.id) : undefined);

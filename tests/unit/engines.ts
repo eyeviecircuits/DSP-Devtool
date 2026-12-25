@@ -92,7 +92,30 @@ function oneMinusExp(u: number): number {
   return c;
 }
 
-interface Memory { type: string; y: number; phase: number; noise: number; seed: number; trigger: number }
+const HALF6 = [0.063968381, 0.227341462, 0.429655117, 0.621937244, 0.785891066, 0.929044448].map(f);
+const HALF3 = [0.108676926, 0.384183535, 0.76062527].map(f);
+type Chain = [x: number, y: number][];
+/** One of a half-band filter's two all-pass chains. */
+function chain(state: Chain, k: number[], first: number, x: number): number {
+  for (let i = first; i < k.length; i += 2) {
+    const s = state[i] ??= [0, 0];
+    const y = flush(f(f(f(x - s[1]) * k[i]!) + s[0]));
+    state[i] = [x, y];
+    x = y;
+  }
+  return x;
+}
+/** Run f at 2^levels times the rate. */
+function faster(levels: number, state: Chain[], shape: (x: number) => number, x: number, depth = 0): number {
+  if (!levels) return shape(x);
+  const k = depth ? HALF3 : HALF6;
+  const [up, down] = [state[depth * 2] ??= [], state[depth * 2 + 1] ??= []];
+  const a = faster(levels - 1, state, shape, chain(up, k, 0, x), depth + 1);
+  const b = faster(levels - 1, state, shape, chain(up, k, 1, x), depth + 1);
+  return flush(f(f(chain(down, k, 0, b) + chain(down, k, 1, a)) * 0.5));
+}
+
+interface Memory { over: Chain[]; type: string; y: number; phase: number; noise: number; seed: number; trigger: number }
 
 export class Reference {
   private memory = new Map<number, Memory>();
@@ -111,7 +134,7 @@ export class Reference {
     for (const b of blocks) {
       this.types.set(b.id, b.type);
       let m = this.memory.get(b.id);
-      if (m?.type !== b.type) this.memory.set(b.id, m = { type: b.type, y: 0, phase: 0, noise: 0, seed: NaN, trigger: 0 });
+      if (m?.type !== b.type) this.memory.set(b.id, m = { over: [], type: b.type, y: 0, phase: 0, noise: 0, seed: NaN, trigger: 0 });
       if (b.type === 'noise' && m.seed !== b.numbers.seed) { m.seed = b.numbers.seed!; m.noise = scramble(m.seed); }
       if (b.type === 'delay') this.past.set(b.id, (this.past.get(b.id) ?? []).slice(-size(b)).map((x) => stored(b, x)));
     }
@@ -138,7 +161,7 @@ export class Reference {
         if (b.type === 'toggle') v = patch.toggles[Number(b.switches.index) - 1]!;
         if (b.type === 'compare') v = read(b, 'a') > read(b, 'b') ? 1 : 0;
         if (b.type === 'hold') { const x = read(b, 'signal'); if (fired(read(b, 'trigger'))) m.y = x; v = m.y; }
-        if (b.type === 'curve') v = this.curve(b, read(b, 'signal'));
+        if (b.type === 'curve') v = faster(['1x', '2x', '4x'].indexOf(b.switches.quality!), m.over, (x) => this.curve(b, x), read(b, 'signal'));
         if (b.type === 'smooth') {
           const x = read(b, 'signal');
           const a = read(b, 'amount');

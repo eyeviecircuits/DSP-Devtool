@@ -5,10 +5,10 @@ import { curveFunction } from '../model/curve';
 import { formatNumber } from '../model/decimal';
 import { cableInto } from '../model/patch';
 import type { Patch } from '../model/patch';
-import { bodyBox, fitsInside, labelsOf, portsOf, slidersOf } from './geometry';
+import { PIECE, bodyBox, fitsInside, labelsOf, portsOf, slidersOf } from './geometry';
 import type { Point, Port } from './geometry';
 
-export interface Colors { bg: string; grid: string; line: string; dim: string; accent: string; wave: string; fill: string }
+export interface Colors { bg: string; grid: string; line: string; dim: string; accent: string; wave: string; fill: string; dark: string }
 type Ctx = CanvasRenderingContext2D;
 
 export const MONO = 'ui-monospace, Menlo, monospace';
@@ -155,76 +155,93 @@ export function drawSymbol(ctx: Ctx, p: Patch, b: Block, c: Colors, width: numbe
   }
 }
 
-/** What is happening inside a big block right now. */
+/** What a big block shows of itself. */
 export interface Live {
   /** Its recent output, as in canvas.ts. */
   rows?: Float32Array;
   head?: number;
   /** The present value of a slider something else is turning, or undefined if nothing is. */
   turned?: (key: string) => number | undefined;
+  /** Measured by faces.worker.ts. */
+  face?: { kind: 'shape' | 'response' | 'echo'; points: Float32Array } | null;
+  text?: (key: string, v: number) => string;
   legible?: boolean;
+  tint?: number;
+}
+
+/** A family's colour, right for light or dark paper. */
+export function tints(hue: number, dark: boolean) {
+  return dark
+    ? { ink: `hsl(${hue} 78% 68%)`, wash: `hsl(${hue} 45% 27%)`, faint: `hsl(${hue} 40% 15%)` }
+    : { ink: `hsl(${hue} 72% 40%)`, wash: `hsl(${hue} 68% 84%)`, faint: `hsl(${hue} 60% 96%)` };
 }
 
 export function drawPiece(ctx: Ctx, b: Block, c: Colors, width: number, color: string, live: Live) {
   const k = bodyBox(b);
-  ctx.lineWidth = width;
-  ctx.strokeStyle = color;
+  const t = tints(live.tint ?? 211, c.dark === '1');
   ctx.fillStyle = c.bg;
   ctx.fillRect(k.x0, k.y0, k.x1 - k.x0, k.y1 - k.y0);
-  ctx.strokeRect(k.x0, k.y0, k.x1 - k.x0, k.y1 - k.y0);
   ctx.globalAlpha = b.off ? 0.4 : 1;
+
+  // Name, and on or off in the corner.
   ctx.fillStyle = color;
   ctx.textBaseline = 'middle';
-  math(ctx, [[b.title!, 'italic']], b.x, k.y0 + 18, 23, k.x1 - k.x0 - 84);
-
-  // Its output: about a second, newest on the side it leaves from.
-  const [left, right] = [k.x0 + 14, k.x1 - 14];
-  const y = b.y - 9;
-  ctx.fillStyle = c.wave;
-  if (live.rows && !b.off) {
-    // A mover's 0 to 1 fills the space; sound is drawn around the middle, on one scale everywhere.
-    const mover = !mainInput(b);
-    const height = (v: number) => Math.min(22, Math.max(-22, mover ? v * 44 - 22 : v * 40));
-    const { rows } = live;
-    const head = live.head ?? 0;
-    const count = rows.length / 2;
-    const steps = Math.floor((right - left) / 3);
-    const each = 14;
-    const newest = Math.floor((head - 1) / each) * each;
-    for (let s = 0; s < steps; s++) {
-      let [low, high] = [Infinity, -Infinity];
-      for (let q = 0; q < each; q++) {
-        const r = (((newest - s * each - q) % count) + count) % count * 2;
-        low = Math.min(low, rows[r]!); high = Math.max(high, rows[r + 1]!);
-      }
-      const [up, down] = [height(high), height(low)];
-      ctx.fillRect(b.flip ? left + s * 3 : right - s * 3 - 2, y - up - 0.6, 2, up - down + 1.2);
-    }
-  } else ctx.fillRect(left, y - 0.6, right - left, 1.2);
-
-  // On or off, in the corner.
+  math(ctx, [[b.title!, 'italic']], b.x, k.y0 + 17, 25, k.x1 - k.x0 - 84);
   ctx.beginPath();
-  ctx.arc(k.x1 - 18, k.y0 + 18, 6, 0, Math.PI * 2);
-  ctx.strokeStyle = color;
-  ctx.fillStyle = b.off ? c.bg : color;
+  ctx.arc(k.x1 - 18, k.y0 + 17, 6, 0, Math.PI * 2);
+  ctx.strokeStyle = b.off ? c.dim : t.ink;
+  ctx.lineWidth = width;
+  ctx.fillStyle = b.off ? c.bg : t.ink;
   ctx.fill();
   ctx.stroke();
 
+  // The display.
+  const [x0, x1, y0, y1] = [k.x0 + 1, k.x1 - 1, b.y + PIECE.face.top, b.y + PIECE.face.bottom];
+  ctx.save();
+  ctx.beginPath(); ctx.rect(x0, y0, x1 - x0, y1 - y0); ctx.clip();
+  ctx.fillStyle = t.faint;
+  ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  const meter = 7;
+  const wide = x1 - x0 - meter;
+  if (live.face) drawFace(ctx, live.face, x0, y0, wide, y1 - y0, t, width);
+  else if (live.rows) drawTrace(ctx, live, !mainInput(b), !!b.off, x0, y0, wide, y1 - y0, t);
+  if (live.rows) {
+    // How loud it is right now, with the top quarter in the warning colour.
+    let top = 0;
+    const count = live.rows.length / 2;
+    for (let q = 1; q <= 40; q++) { const r = (((live.head ?? 0) - q + count) % count) * 2; top = Math.max(top, Math.abs(live.rows[r]!), Math.abs(live.rows[r + 1]!)); }
+    const up = Math.min(1, Math.max(0, 1 + 20 * Math.log10(Math.max(1e-4, top)) / 48));
+    ctx.fillStyle = top > 0.891 ? c.accent : t.ink;
+    ctx.fillRect(x1 - meter + 2, y1 - up * (y1 - y0), meter - 2, up * (y1 - y0));
+  }
+  ctx.restore();
+
   ctx.textAlign = 'left';
-  ctx.font = `13px ${MONO}`;
   for (const { key, label, box } of slidersOf(b)) {
     const turned = live.turned?.(key);
     const v = Math.min(1, Math.max(0, turned ?? b.numbers[key]!));
-    ctx.fillStyle = c.fill;
-    ctx.fillRect(box.x0, box.y0, (box.x1 - box.x0) * v, box.y1 - box.y0);
-    ctx.lineWidth = width * 0.7;
-    ctx.strokeStyle = turned === undefined ? c.line : c.wave;
+    const at = box.x0 + (box.x1 - box.x0) * v;
+    ctx.fillStyle = t.wash;
+    ctx.fillRect(box.x0, box.y0, at - box.x0, box.y1 - box.y0);
+    ctx.lineWidth = width * 0.6;
+    ctx.strokeStyle = turned === undefined ? c.dim : t.ink;
     ctx.strokeRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
+    ctx.fillStyle = t.ink;
+    ctx.fillRect(Math.min(box.x1 - 3, Math.max(box.x0, at - 1.5)), box.y0, 3, box.y1 - box.y0);
     if (live.legible === false) continue;
     ctx.fillStyle = c.line;
+    ctx.font = `13px ${MONO}`;
     ctx.fillText(label, box.x0 + 10, (box.y0 + box.y1) / 2 + 1);
+    if (live.text) {
+      ctx.textAlign = 'right';
+      ctx.fillStyle = c.dim;
+      ctx.font = `12px ${MONO}`;
+      ctx.fillText(live.text(key, v), box.x1 - 9, (box.y0 + box.y1) / 2 + 1);
+      ctx.textAlign = 'left';
+    }
   }
   // Other cable inputs, by name.
+  ctx.font = `13px ${MONO}`;
   for (const q of portsOf(b)) {
     const n = b.ports!.find((r) => r.key === q.input);
     if (!n || n.slider || q.tip.y === b.y) continue;
@@ -234,6 +251,80 @@ export function drawPiece(ctx: Ctx, b: Block, c: Colors, width: number, color: s
   }
   ctx.textAlign = 'left';
   ctx.globalAlpha = 1;
+  ctx.lineWidth = width;
+  ctx.strokeStyle = color;
+  ctx.strokeRect(k.x0, k.y0, k.x1 - k.x0, k.y1 - k.y0);
+}
+
+type Tints = ReturnType<typeof tints>;
+
+function drawFace(ctx: Ctx, face: NonNullable<Live['face']>, x: number, y: number, w: number, h: number, t: Tints, width: number) {
+  const { kind, points } = face;
+  const n = points.length;
+  const at = (i: number) => x + i / (n - 1) * w;
+  ctx.lineWidth = width * 0.5;
+  ctx.strokeStyle = t.wash;
+  if (kind === 'echo') {
+    // Bars either side of the middle, 60 dB from silence to full.
+    const step = w / n;
+    ctx.fillStyle = t.ink;
+    points.forEach((v, i) => {
+      const a = Math.max(0.6, Math.min(1, (v + 60) / 60) ** 1.4 * h * 0.46);
+      ctx.fillRect(x + i * step, y + h / 2 - a, step * 0.62, a * 2);
+    });
+    return;
+  }
+  const height = kind === 'shape' ? (v: number) => y + h / 2 - v * h * 0.4 : (v: number) => y + h * (0.36 - v / 66);
+  ctx.beginPath();
+  if (kind === 'response') for (const hz of [100, 1000, 10000]) { const u = x + Math.log(hz / 40) / Math.log(400) * w; ctx.moveTo(u, y); ctx.lineTo(u, y + h); }
+  ctx.moveTo(x, height(0)); ctx.lineTo(x + w, height(0));
+  ctx.stroke();
+  if (kind === 'shape') {
+    // The clean wave it started as, behind.
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) ctx.lineTo(at(i), height(Math.sin(4 * Math.PI * i / (n - 1))));
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  points.forEach((v, i) => ctx.lineTo(at(i), Math.min(y + h + 4, Math.max(y - 4, height(v)))));
+  ctx.lineWidth = width * 1.5;
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = t.ink;
+  ctx.stroke();
+  // Shaded down to the middle line, or to the floor.
+  ctx.lineTo(x + w, kind === 'shape' ? height(0) : y + h);
+  ctx.lineTo(x, kind === 'shape' ? height(0) : y + h);
+  ctx.closePath();
+  const alpha = ctx.globalAlpha;
+  ctx.globalAlpha = alpha * 0.16;
+  ctx.fillStyle = t.ink;
+  ctx.fill();
+  ctx.globalAlpha = alpha;
+  ctx.lineJoin = 'miter';
+}
+
+/** The last couple of seconds of real output, newest at the right. */
+function drawTrace(ctx: Ctx, live: Live, mover: boolean, off: boolean, x: number, y: number, w: number, h: number, t: Tints) {
+  const rows = live.rows!;
+  const count = rows.length / 2;
+  const each = 7;
+  const step = 1.5;
+  const newest = Math.floor(((live.head ?? 0) - 1) / each) * each;
+  // A mover's 0 to 1 fills the space; sound is drawn around the middle, on one scale everywhere.
+  const height = (v: number) => (mover ? y + h * (0.94 - 0.88 * Math.min(1, Math.max(0, v))) : y + h / 2 - Math.min(0.48, Math.max(-0.48, v * 0.75)) * h);
+  ctx.fillStyle = t.ink;
+  let [below, above] = [-Infinity, Infinity];
+  for (let s = 0; s * step < w; s++) {
+    let [low, high] = [Infinity, -Infinity];
+    for (let q = 0; q < each; q++) {
+      const r = (((newest - s * each - q) % count) + count) % count * 2;
+      low = Math.min(low, rows[r]!); high = Math.max(high, rows[r + 1]!);
+    }
+    if (off) low = high = 0;
+    const [a, b] = [height(Math.max(high, below)), height(Math.min(low, above))];
+    [below, above] = [low, high];
+    ctx.fillRect(x + w - (s + 1) * step, a - 0.7, step, b - a + 1.4);
+  }
 }
 
 /** Lines out to the ports nothing is plugged into, and the text beside the symbol. */
