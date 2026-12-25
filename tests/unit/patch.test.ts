@@ -4,10 +4,12 @@ import type { BlockType } from '../../src/model/blocks';
 import { applyDelta, diff } from '../../src/model/history';
 import type { Delta } from '../../src/model/history';
 import {
-  addBlock, blocksOf, cableInto, cablesOf, connect, emptyPatch, hasUnmarkedLoop, moveBlock, parsePatch,
+  addBlock, blocksOf, cableInto, cablesOf, connect, emptyPatch, flipBlock, hasUnmarkedLoop, insertInto, moveBlock, parsePatch,
   removeBlock, removeCable, serialize, setNumber, setPot, setSwitch, setToggle, toFile,
 } from '../../src/model/patch';
 import type { Patch } from '../../src/model/patch';
+import { bodyBox, findPort } from '../../src/ui/geometry';
+import { routeAll, turnsFit } from '../../src/ui/routing';
 
 const build = (...types: BlockType[]) => types.reduce((p, t) => addBlock(p, t, 0, 0).patch, emptyPatch());
 const marks = (p: Patch) => cablesOf(p).filter((c) => c.loopDelay).map((c) => `${c.from}>${c.to}`);
@@ -105,7 +107,7 @@ test('bad files are refused with a reason', () => {
   const bad = (change: (f: any) => void) => { const f = structuredClone(good); change(f); return () => parsePatch(JSON.stringify(f)); };
   expect(() => parsePatch('nope')).toThrow('not JSON');
   expect(() => parsePatch('{}')).toThrow('not a DSP patcher');
-  expect(bad((f) => { f.version = 2; })).toThrow('newer');
+  expect(bad((f) => { f.version = 3; })).toThrow('newer');
   expect(bad((f) => { f.blocks[0].type = 'reverb'; })).toThrow('Unknown block');
   expect(bad((f) => { f.blocks[0].numbers.a = null; })).toThrow('has no a');
   expect(bad((f) => { f.cables[0].from = 9; })).toThrow("isn't there");
@@ -151,4 +153,53 @@ test('random edits: loops stay computable, files round-trip, undo reaches empty 
     for (const d of deltas) u = applyDelta(u, d, 'redo');
     expect(u).toEqual(p);
   }
+});
+
+test('version 1 patches open with their layout kept', () => {
+  const f: any = toFile(build('add', 'add'));
+  f.version = 1;
+  f.blocks.forEach((b: any, i: number) => { delete b.flip; b.x = i * 300; b.y = 100; });
+  expect(blocksOf(parsePatch(JSON.stringify(f))).map((b) => [b.x, b.y, b.flip])).toEqual([[88, 154, false], [374, 154, false]]);
+});
+
+test('a Delay spliced into a marked loop makes the mark unnecessary', () => {
+  let p = connect(connect(build('add', 'multiply'), 1, 2, 'a'), 2, 1, 'a');
+  const made = addBlock(p, 'delay', 0, 0);
+  p = insertInto(made.patch, made.id, cableInto(p, 2, 'a')!.id);
+  expect(marks(p)).toEqual([]);
+  expect(hasUnmarkedLoop(p)).toBe(false);
+});
+
+test('routes: right angles, ends on the ports, clear of blocks when there is room', () => {
+  let seed = 5;
+  const rnd = (n: number) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return Math.floor(seed / 2 ** 32 * n); };
+  let blocked = 0; let total = 0;
+  for (let run = 0; run < 40; run++) {
+    let p = emptyPatch();
+    for (let i = 0; i < 20; i++) {
+      const { patch, id } = addBlock(p, (['add', 'multiply', 'delay', 'smooth', 'compare'] as const)[rnd(5)]!, (i % 5) * 330 + rnd(4) * 22, Math.floor(i / 5) * 198 + rnd(3) * 22);
+      p = rnd(3) ? patch : flipBlock(patch, id);
+    }
+    for (let i = 0; i < 24; i++) { const to = 1 + rnd(20); p = connect(p, 1 + rnd(20), to, BLOCK_DEFS[p.blocks[to]!.type].inputs[rnd(2)]!.key); }
+    const routes = routeAll(p);
+    for (const c of cablesOf(p)) {
+      const { points, turns } = routes.get(c.id)!;
+      const end = findPort(p.blocks[c.to]!, c.input);
+      expect(points[0]).toEqual(findPort(p.blocks[c.from]!, null).tip);
+      expect(points.at(-1)).toEqual(end.tip);
+      expect(turnsFit(turns, end.below)).toBe(true);
+      total++;
+      let hit = false;
+      for (let i = 0; i + 1 < points.length; i++) {
+        const [a, b] = [points[i]!, points[i + 1]!];
+        expect(a.x === b.x || a.y === b.y).toBe(true);
+        for (const k of blocksOf(p).map(bodyBox)) {
+          if (Math.max(a.x, b.x) > k.x0 && Math.min(a.x, b.x) < k.x1 && Math.max(a.y, b.y) > k.y0 && Math.min(a.y, b.y) < k.y1) hit = true;
+        }
+      }
+      if (hit) blocked++;
+    }
+  }
+  console.log(`routes through a block: ${blocked} of ${total}`);
+  expect(blocked / total).toBeLessThan(0.02);
 });

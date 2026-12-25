@@ -1,6 +1,6 @@
 // Autosave. The patch and its whole undo history live in IndexedDB.
 import type { Delta } from './model/history';
-import { fromFile, toFile } from './model/patch';
+import { fromFile, toFile, upgradeBlock } from './model/patch';
 import type { Patch } from './model/patch';
 import type { Wav } from './audio/wav';
 
@@ -35,7 +35,15 @@ export class Storage {
     ]);
     if (!state) return null;
     try {
-      return { patch: fromFile(state.file), history, cursor: state.cursor };
+      const patch = fromFile(state.file);
+      if ((state.file as { version: number }).version === 1) {
+        for (const d of history) for (const c of d.blocks) { c[1] &&= upgradeBlock(c[1]); c[2] &&= upgradeBlock(c[2]); }
+        const w = this.db.transaction(['state', 'history'], 'readwrite');
+        history.forEach((d, i) => w.objectStore('history').put(d, i));
+        w.objectStore('state').put({ file: toFile(patch), cursor: state.cursor }, 'main');
+        await done(w);
+      }
+      return { patch, history, cursor: state.cursor };
     } catch (e) {
       // Keep the unreadable copy instead of letting the next change overwrite it.
       const w = this.db.transaction('state', 'readwrite');

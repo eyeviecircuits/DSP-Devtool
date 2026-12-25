@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { beforeAll, describe, expect, test } from 'vitest';
 import { BLOCK_DEFS } from '../../src/model/blocks';
 import type { BlockType } from '../../src/model/blocks';
-import { addBlock, blocksOf, cableInto, cablesOf, connect, emptyPatch, removeBlock, removeCable, setNumber, setSwitch } from '../../src/model/patch';
+import { addBlock, blocksOf, cableInto, cablesOf, connect, emptyPatch, insertInto, removeBlock, removeCable, setNumber, setSwitch } from '../../src/model/patch';
 import type { Patch } from '../../src/model/patch';
 import { mixToMono, wavHeader } from '../../src/audio/wav';
 import { Reference, buildC, native, wasm } from './engines';
@@ -156,6 +156,35 @@ test('random patches with live edits: native, WebAssembly and the reference agre
   console.log(`WebAssembly against native: largest difference ${biggest} over ${samples} samples; 250 patches, ${loops} with marked loops, ${faults} reached infinity, ${audible} of 1250 stretches audible`);
   expect(loops).toBeGreaterThan(50);
   expect(audible).toBeGreaterThan(500);
+}, 60000);
+
+test('splicing a neutral block into any cable leaves the sound exactly the same', () => {
+  let seed = 3;
+  const rnd = (n: number) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return Math.floor(seed / 2 ** 32 * n); };
+  let marked = 0; let checked = 0;
+  for (let run = 0; run < 60; run++) {
+    let p = build('in', 'out', 'add', 'multiply', 'delay', 'add', 'multiply', 'add');
+    for (let i = 0; i < 30; i++) {
+      const to = 3 + rnd(6);
+      p = connect(p, [1, 3, 4, 5, 6, 7, 8][rnd(7)]!, to, BLOCK_DEFS[p.blocks[to]!.type].inputs[rnd(2)]!.key);
+    }
+    for (const id of [4, 7]) p = setNumber(p, id, 'b', 0.4);
+    p = connect(p, 3 + rnd(6), 2, 'signal');
+    const x = Float32Array.from({ length: 300 }, () => rnd(2000) / 1000 - 1);
+    const play = (q: Patch) => { const w = wasm(); w.load(q); return w.run(x); };
+    const before = play(p);
+    if (before.fault) continue;
+    for (const c of cablesOf(p)) {
+      const { patch, id } = addBlock(p, 'multiply', 0, 0); // b = 1
+      const q = insertInto(patch, id, c.id);
+      expect(cablesOf(q)).toHaveLength(cablesOf(p).length + 1);
+      if (c.loopDelay) marked++;
+      checked++;
+      expect(play(q).out, `run ${run} cable ${c.id}`).toEqual(before.out);
+    }
+  }
+  expect(marked).toBeGreaterThan(20);
+  expect(checked).toBeGreaterThan(200);
 }, 60000);
 
 test('WAV header and mono mix', () => {

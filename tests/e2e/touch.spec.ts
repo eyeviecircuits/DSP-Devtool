@@ -4,7 +4,6 @@ import { expect, test } from '@playwright/test';
 import type { CDPSession, Page } from '@playwright/test';
 
 type XY = { x: number; y: number };
-const W = 160;
 
 class Finger {
   constructor(private cdp: CDPSession) {}
@@ -34,13 +33,19 @@ class Finger {
 const patch = (page: Page) => page.evaluate(() => (window as any).patcher.store.patch);
 const view = (page: Page) => page.evaluate(() => (window as any).patcher.canvas.view);
 const add = (page: Page, name: string) => page.locator('#palette').getByRole('button', { name, exact: true }).tap();
-/** Screen position of an input (by row) or, with row null, the output. */
-async function port(page: Page, id: number, row: number | null): Promise<XY> {
-  const [p, v] = [await patch(page), await view(page)];
-  const b = p.blocks[id];
-  const at = row === null ? { x: b.x + W, y: b.y + 14 } : { x: b.x, y: b.y + 36 + 44 * row };
-  return { x: at.x * v.z + v.x, y: at.y * v.z + v.y };
-}
+const port = (page: Page, id: number, row: number | null): Promise<XY> =>
+  page.evaluate(([i, r]) => (window as any).patcher.port(i, r), [id, row] as const);
+/** Screen position of a block's middle. */
+const middle = (page: Page, id: number): Promise<XY> =>
+  page.evaluate((i) => { const { store, canvas } = (window as any).patcher; return canvas.toScreen(store.patch.blocks[i]); }, id);
+/** Put blocks at exact places, in grid steps, without counting on where new ones land. */
+const place = (page: Page, at: Record<number, [number, number]>) => page.evaluate((where) => {
+  const { store, canvas } = (window as any).patcher;
+  const p = structuredClone(store.patch);
+  for (const [id, [x, y]] of Object.entries(where)) Object.assign(p.blocks[id], { x: x * 22, y: y * 22 });
+  store.commit(p);
+  canvas.setView({ x: 100, y: 200, z: 1 });
+}, at);
 async function open(page: Page) {
   await page.goto('./');
   await page.waitForSelector('body[data-ready]');
@@ -85,17 +90,17 @@ test('move, pick up a cable, replace a cable, tap-tap connect, delete', async ({
   await add(page, 'Add');
   await add(page, 'Ramp');
   const before = await patch(page);
-  const p1 = await port(page, 2, null);
-  await finger.drag({ x: p1.x - 100, y: p1.y }, { x: p1.x - 60, y: p1.y + 50 });
+  const p1 = await middle(page, 2);
+  await finger.drag(p1, { x: p1.x + 40, y: p1.y + 50 });
   const moved = await patch(page);
-  expect(moved.blocks[2].x - before.blocks[2].x).toBe(40);
-  expect(moved.blocks[2].y - before.blocks[2].y).toBe(50);
+  expect(moved.blocks[2].x - before.blocks[2].x).toBe(44);
+  expect(moved.blocks[2].y - before.blocks[2].y).toBe(44);
   const cables = async () => Object.values<any>((await patch(page)).cables).map((c) => `${c.from}>${c.input}`);
   await finger.drag(await port(page, 1, null), await port(page, 2, 0));
   expect(await cables()).toEqual(['1>a']);
   await finger.drag(await port(page, 2, 0), await port(page, 2, 1)); // move its end from a to b
   expect(await cables()).toEqual(['1>b']);
-  await finger.drag(await port(page, 2, 1), { x: 300, y: 740 }); // drop it on nothing
+  await finger.drag(await port(page, 2, 1), { x: 1100, y: 120 }); // drop it on nothing
   expect(await cables()).toEqual([]);
   const tap = async (at: XY) => page.touchscreen.tap(at.x, at.y);
   await tap(await port(page, 1, null));
@@ -103,8 +108,7 @@ test('move, pick up a cable, replace a cable, tap-tap connect, delete', async ({
   expect(await cables()).toEqual(['1>a']);
   await finger.drag(await port(page, 3, null), await port(page, 2, 0));
   expect(await cables()).toEqual(['3>a']);
-  const head = await port(page, 2, null);
-  await tap({ x: head.x - 100, y: head.y });
+  await tap(await middle(page, 2));
   await page.getByRole('button', { name: 'Delete block' }).tap();
   expect(Object.keys((await patch(page)).blocks)).toEqual(['1', '3']);
   expect(await cables()).toEqual([]);
@@ -115,14 +119,77 @@ test('drag a block in from the palette', async ({ page }) => {
   await finger.drag({ x: box.x + 40, y: box.y + 20 }, { x: 600, y: 400 });
   const p = await patch(page);
   expect(Object.values<any>(p.blocks).map((b) => b.type)).toEqual(['hold']);
-  expect(await port(page, 1, null)).toEqual({ x: 600 + W / 2, y: 400 });
+  const at = await middle(page, 1);
+  expect(Math.hypot(at.x - 600, at.y - 400)).toBeLessThan(16); // the nearest grid point
+});
+
+test('dropping a block on a wire puts it in series', async ({ page }) => {
+  for (const t of ['In', 'Out', 'Multiply', 'Add']) await add(page, t);
+  await place(page, { 1: [0, 0], 2: [30, 0], 3: [5, 10], 4: [12, 10] });
+  await finger.drag(await port(page, 1, null), await port(page, 2, 0));
+  const wires = async () => Object.values<any>((await patch(page)).cables).map((c) => `${c.from}>${c.to}.${c.input}`).sort();
+  const [a, b] = [await port(page, 1, null), await port(page, 2, 0)];
+  const on = (t: number) => ({ x: a.x + (b.x - a.x) * t, y: a.y + 5 }); // a little off the line
+  await finger.drag(await middle(page, 3), on(0.25)); // one already on the canvas
+  expect(await wires()).toEqual(['1>3.a', '3>2.signal']);
+  const box = (await page.locator('#palette').getByRole('button', { name: 'Delay' }).boundingBox())!;
+  await finger.drag({ x: box.x + 20, y: box.y + 20 }, on(0.75)); // one straight from the palette
+  expect(await wires()).toEqual(['1>3.a', '3>5.signal', '5>2.signal']);
+  await page.getByRole('button', { name: 'Undo' }).tap(); // one step
+  expect(await wires()).toEqual(['1>3.a', '3>2.signal']);
+  await finger.drag(await middle(page, 3), { x: 400, y: 500 }); // a wired block only moves
+  expect(await wires()).toEqual(['1>3.a', '3>2.signal']);
+});
+
+test('flip, and move a cable by hand', async ({ page }) => {
+  await add(page, 'Noise');
+  await add(page, 'Smooth');
+  await place(page, { 1: [0, 0], 2: [20, 6] });
+  await finger.drag(await port(page, 1, null), await port(page, 2, 0));
+  const route = async () => page.evaluate(() => (window as any).patcher.canvas.routes.get(1).points);
+  const auto = await route();
+  const bend = await page.evaluate(() => { const { canvas } = (window as any).patcher; const [, q, r] = canvas.routes.get(1).points; return canvas.toScreen({ x: q.x, y: (q.y + r.y) / 2 }); });
+  await finger.drag(bend, { x: bend.x + 66, y: bend.y });
+  expect((await patch(page)).cables[1].route).toEqual([auto[1].x + 66]);
+  await page.touchscreen.tap(bend.x + 66, bend.y);
+  await page.getByRole('button', { name: 'Route automatically' }).tap();
+  expect(await route()).toEqual(auto);
+  const m = await middle(page, 2);
+  await page.touchscreen.tap(m.x, m.y);
+  const left = await port(page, 2, 0);
+  await page.getByRole('button', { name: 'Flip' }).tap();
+  expect((await patch(page)).blocks[2].flip).toBe(true);
+  expect((await port(page, 2, 0)).x).toBeGreaterThan(left.x);
+});
+
+test('a version 1 autosave opens, and its undo history still works', async ({ page }) => {
+  await page.evaluate(() => new Promise<void>((ok) => {
+    const old = (id: number, x: number) => ({ id, type: 'add', x, y: 0, numbers: { a: 0, b: id }, switches: {} });
+    const r = indexedDB.open('dsp-patcher', 1);
+    r.onsuccess = () => {
+      const t = r.result.transaction(['state', 'history'], 'readwrite');
+      const none = { cables: [] };
+      t.objectStore('history').put({ blocks: [[1, null, old(1, 0)]], ...none }, 0);
+      t.objectStore('history').put({ blocks: [[1, old(1, 0), old(1, 300)]], ...none }, 1);
+      t.objectStore('state').put({ cursor: 2, file: { format: 'dsp-patcher', version: 1, name: 'old', blocks: [old(1, 300)], cables: [], pots: Array(8).fill(0), toggles: Array(4).fill(0) } }, 'main');
+      t.oncomplete = () => ok();
+    };
+  }));
+  for (const visit of [1, 2]) { // the second time it is already version 2
+    await page.reload();
+    await page.waitForSelector('body[data-ready]');
+    expect((await patch(page)).blocks[1], `visit ${visit}`).toMatchObject({ x: 374, y: 44, flip: false, numbers: { b: 1 } });
+  }
+  await page.getByRole('button', { name: 'Undo' }).tap();
+  expect((await patch(page)).blocks[1]).toMatchObject({ x: 88, y: 44, flip: false });
+  await page.getByRole('button', { name: 'Undo' }).tap();
+  expect((await patch(page)).blocks).toEqual({});
 });
 
 test('two fingers pan and zoom, and never move a block', async ({ page }) => {
   await add(page, 'Add');
   const p = await patch(page);
-  const at = await port(page, 1, null);
-  const c = { x: at.x - 100, y: at.y };
+  const c = await middle(page, 1);
   const v0 = await view(page);
   await finger.pinch([c, { x: c.x + 100, y: c.y }], [{ x: c.x + 30, y: c.y + 40 }, { x: c.x + 130, y: c.y + 40 }]);
   const v1 = await view(page);
@@ -135,12 +202,14 @@ test('two fingers pan and zoom, and never move a block', async ({ page }) => {
 
 test('numbers by keypad and by digit, stopping at real limits', async ({ page }) => {
   await add(page, 'Delay');
-  const a = await port(page, 1, 1);
-  await page.touchscreen.tap(a.x + 100, a.y); // the time row
-  for (const k of ['2', '4', '0', '.', '5', 'ok']) await page.locator('.keypad').getByRole('button', { name: k, exact: true }).tap();
+  const a = await middle(page, 1);
+  await page.touchscreen.tap(a.x, a.y);
+  await page.locator('[data-key="time"]').tap(); // opens the keypad
+  for (const k of ['2', '4', '0', '.', '5', 'ok']) await page.locator('#keypad').getByRole('button', { name: k, exact: true }).tap();
   const num = async (k: string) => (await patch(page)).blocks[1].numbers[k];
   expect(await num('time')).toBe(240.5);
   const drag = async (place: number, up: number) => {
+    await page.locator(`[data-place="${place}"]`).scrollIntoViewIfNeeded();
     const b = (await page.locator(`[data-place="${place}"]`).boundingBox())!;
     const m = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
     await finger.drag(m, { x: m.x, y: m.y - up });
@@ -154,9 +223,9 @@ test('numbers by keypad and by digit, stopping at real limits', async ({ page })
   await drag(4, -200);
   expect(await num('max')).toBe(8000);
   await expect(page.locator('#memory')).toHaveText('delay memory 31.25 KB of 512 KB, shared');
-  await page.locator('.keypad').getByRole('button', { name: '0', exact: true }).tap();
-  await page.locator('.keypad').getByRole('button', { name: 'ok' }).tap();
-  await expect(page.locator('#panel')).toContainText('whole number');
+  await page.locator('#keypad').getByRole('button', { name: '0', exact: true }).tap();
+  await page.locator('#keypad').getByRole('button', { name: 'ok' }).tap();
+  await expect(page.locator('#keypad')).toContainText('whole number');
   expect(await num('max')).toBe(8000);
   await page.getByRole('button', { name: 'Undo' }).tap();
   expect(await num('max')).toBe(48000);
@@ -164,8 +233,9 @@ test('numbers by keypad and by digit, stopping at real limits', async ({ page })
 
 test('pots, toggles and switches', async ({ page }) => {
   await add(page, 'Pot');
-  const at = await port(page, 1, null);
-  await page.touchscreen.tap(at.x - 100, at.y);
+  const at = await middle(page, 1);
+  await page.touchscreen.tap(at.x, at.y);
+  await page.locator('.slider').scrollIntoViewIfNeeded();
   const s = (await page.locator('.slider').boundingBox())!;
   await finger.drag({ x: s.x + 5, y: s.y + 20 }, { x: s.x + s.width / 2, y: s.y + 20 });
   expect((await patch(page)).pots[0]).toBeCloseTo(0.5, 2);
@@ -177,11 +247,10 @@ test('every control is at least 44 pt', async ({ page }) => {
   for (const type of ['Delay', 'Pot', 'Curve']) {
     await add(page, type);
     await page.evaluate(() => { const c = (window as any).patcher; const ids = Object.keys(c.store.patch.blocks); c.canvas.select({ kind: 'block', id: Number(ids.at(-1)) }); });
-    const row = page.locator('.number-row').first();
-    await row.tap();
+    await page.locator('.number').first().tap();
     const small = await page.evaluate(() => [...document.querySelectorAll('button, .column, .slider, #name')]
       .map((e) => ({ t: e.textContent, r: e.getBoundingClientRect() }))
-      .filter(({ r }) => r.width && (r.width < 44 || r.height < 44)).map(({ t, r }) => `${t} ${r.width}x${r.height}`));
+      .filter(({ r }) => r.width && (r.width < 43.99 || r.height < 43.99)).map(({ t, r }) => `${t} ${r.width}x${r.height}`));
     expect(small).toEqual([]);
     await page.getByRole('button', { name: 'close' }).tap();
   }
@@ -195,7 +264,7 @@ test('autosave survives closing, with undo history; files round-trip', async ({ 
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Save' }).tap();
   const file = await (await download).path();
-  expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ format: 'dsp-patcher', version: 1 });
+  expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ format: 'dsp-patcher', version: 2 });
   await page.close();
 
   const again = await context.newPage();

@@ -1,104 +1,128 @@
-// Where everything on a block sits, in canvas units (1 unit = 1 pt at zoom 1).
-import { BLOCK_DEFS, delayBytes, formatKB, isWarning, limitNotes, minDelay } from '../model/blocks';
-import type { Block } from '../model/blocks';
+// The size of each symbol and where its inputs and output are, facing right.
+// Everything a cable can touch is on the grid, so level blocks give straight cables.
+import { BLOCK_DEFS, GRID, delayBytes, formatKB, isWarning, limitNotes, minDelay } from '../model/blocks';
+import type { Block, BlockType } from '../model/blocks';
 import { formatNumber } from '../model/decimal';
-import { blockName, cableInto } from '../model/patch';
-import type { Cable, Patch } from '../model/patch';
-
-export const WIDTH = 160;
-export const HEAD = 28; // title and output port
-export const ROW = 44; // between input ports, so each one is a full touch target
-export const LINE = 14;
-export const PLOT = 40;
-const FIRST = 36; // first input port, close under the title
-const PAD = 6;
+import { cableInto } from '../model/patch';
+import type { Patch } from '../model/patch';
 
 export interface Point { x: number; y: number }
-export interface Port extends Point { block: number; input: string | null } // null input = the output
+export interface Box { x0: number; y0: number; x1: number; y1: number }
 
-export interface TextLine { label: string; value?: string; loud?: boolean }
+/** A connection point. The tip touches the symbol; the tail, one grid step out, is what a finger grabs. */
+export interface Port { block: number; input: string | null; tip: Point; tail: Point; below: boolean }
 
-const inputCount = (b: Block) => BLOCK_DEFS[b.type].inputs.length;
-
-export const inputPort = (b: Block, i: number): Port =>
-  ({ block: b.id, input: BLOCK_DEFS[b.type].inputs[i]!.key, x: b.x, y: b.y + FIRST + ROW * i });
-export const outputPort = (b: Block): Port | null =>
-  BLOCK_DEFS[b.type].hasOutput ? { block: b.id, input: null, x: b.x + WIDTH, y: b.y + HEAD / 2 } : null;
+interface Shape { w0: number; w1: number; h: number; tip?: number; below?: { key: string; x: number }; rows?: number[] }
+// w0, w1: extent left and right of the centre. h: half height. tip: where lines meet a symbol smaller than its box.
+const SHAPES: Record<BlockType, Shape> = {
+  in: { w0: 22, w1: 22, h: 22, tip: 5 },
+  out: { w0: 22, w1: 22, h: 22, tip: 5 },
+  delay: { w0: 66, w1: 66, h: 22, below: { key: 'time', x: -44 } },
+  add: { w0: 22, w1: 22, h: 22, below: { key: 'b', x: 0 } },
+  multiply: { w0: 22, w1: 22, h: 22, below: { key: 'b', x: 0 } },
+  curve: { w0: 44, w1: 44, h: 33 },
+  smooth: { w0: 44, w1: 44, h: 22, below: { key: 'amount', x: 0 } },
+  ramp: { w0: 44, w1: 44, h: 22, below: { key: 'reset', x: 0 } },
+  noise: { w0: 22, w1: 22, h: 22 },
+  compare: { w0: 22, w1: 44, h: 38, rows: [-22, 22] },
+  hold: { w0: 44, w1: 44, h: 22, below: { key: 'trigger', x: 0 } },
+  pot: { w0: 22, w1: 22, h: 22 },
+  toggle: { w0: 22, w1: 22, h: 22 },
+};
 
 export function portsOf(b: Block): Port[] {
-  const ports = BLOCK_DEFS[b.type].inputs.map((_, i) => inputPort(b, i));
-  const out = outputPort(b);
-  return out ? [...ports, out] : ports;
+  const s = SHAPES[b.type];
+  const d = b.flip ? -1 : 1;
+  const at = (x: number, y: number): Point => ({ x: b.x + d * x, y: b.y + y });
+  const side = BLOCK_DEFS[b.type].inputs.filter((n) => n.key !== s.below?.key);
+  const ports: Port[] = side.map((n, i) => {
+    const y = s.rows?.[i] ?? 0;
+    return { block: b.id, input: n.key, tip: at(-(s.tip ?? s.w0), y), tail: at(-s.w0 - GRID, y), below: false };
+  });
+  if (s.below) ports.push({ block: b.id, input: s.below.key, tip: at(s.below.x, s.h), tail: at(s.below.x, s.h + GRID), below: true });
+  if (BLOCK_DEFS[b.type].hasOutput) ports.push({ block: b.id, input: null, tip: at(s.tip ?? s.w1, 0), tail: at(s.w1 + GRID, 0), below: false });
+  return ports;
 }
 
-export function cableEnds(p: Patch, c: Cable): [Point, Point] {
-  const to = p.blocks[c.to]!;
-  const i = BLOCK_DEFS[to.type].inputs.findIndex((n) => n.key === c.input);
-  return [outputPort(p.blocks[c.from]!)!, inputPort(to, i)];
+export const findPort = (b: Block, input: string | null) => portsOf(b).find((p) => p.input === input)!;
+
+/** The symbol itself. */
+export function bodyBox(b: Block): Box {
+  const s = SHAPES[b.type];
+  const [l, r] = b.flip ? [s.w1, s.w0] : [s.w0, s.w1];
+  return { x0: b.x - l, y0: b.y - s.h, x1: b.x + r, y1: b.y + s.h };
 }
 
-/** The four Bézier points of a cable. */
-export function cableCurve(a: Point, b: Point): [Point, Point, Point, Point] {
-  const bend = Math.min(220, Math.max(30, Math.hypot(b.x - a.x, b.y - a.y) / 2));
-  return [a, { x: a.x + bend, y: a.y }, { x: b.x - bend, y: b.y }, b];
-}
+/** Text beside a symbol. x and align are for a block facing right, and mirror when it is flipped. */
+export interface Label { x: number; y: number; text: string; align: 'left' | 'right' | 'center'; tone: 'dim' | 'value' | 'warn' }
 
-export function curveAt([a, b, c, d]: [Point, Point, Point, Point], t: number): Point {
-  const u = 1 - t;
-  const k = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t] as const;
-  return {
-    x: k[0] * a.x + k[1] * b.x + k[2] * c.x + k[3] * d.x,
-    y: k[0] * a.y + k[1] * b.y + k[2] * c.y + k[3] * d.y,
-  };
-}
+/** True when the gain triangle has room for its number. */
+export const fitsInside = (text: string) => text.length <= 3;
 
-/** Bottom of the input rows, where the settings start. */
-export const bodyTop = (b: Block) => (inputCount(b) ? FIRST + ROW * (inputCount(b) - 1) + 20 : HEAD);
-/** The input row at a height within the block, or -1. */
-export const rowAt = (b: Block, y: number) => (y < HEAD || y >= bodyTop(b) ? -1 : Math.round((y - FIRST) / ROW));
-
-/** What an input row shows: its cable's source, or the number used without one. */
-export function inputValue(p: Patch, b: Block, key: string): string {
-  const c = cableInto(p, b.id, key);
-  return c ? `<${blockName(p.blocks[c.from]!)}` : formatNumber(b.numbers[key]!);
-}
-
-/** Everything below the input rows: every setting, kept short. The panel spells them out. */
-export function textLines(p: Patch, b: Block): TextLine[] {
+/** Every value the symbol does not show itself. */
+export function labelsOf(p: Patch, b: Block): Label[] {
+  const s = SHAPES[b.type];
   const w = b.switches;
-  const n = (key: string) => formatNumber(b.numbers[key]!);
-  const lines: TextLine[] = [];
-  if (b.type === 'pot') lines.push({ label: 'position', value: formatNumber(p.pots[Number(w.index) - 1]!) });
-  if (b.type === 'toggle') lines.push({ label: 'position', value: String(p.toggles[Number(w.index) - 1]!) });
+  const num = (key: string) => formatNumber(b.numbers[key]!);
+  const open = (key: string) => !cableInto(p, b.id, key);
+  const out: Label[] = [];
+  const unit = b.type === 'smooth' ? ` ${w.unit}` : '';
+
+  // Side inputs: name and number above the stub. Connected ones need no label, except Ramp's rate.
+  const side = BLOCK_DEFS[b.type].inputs.filter((n) => n.key !== s.below?.key);
+  side.forEach((n, i) => {
+    const y = (s.rows?.[i] ?? 0) - 11;
+    const x = -(b.type === 'out' ? 24 : s.w0 + 5); // clear of y[n]
+    if (b.type === 'ramp') out.push({ x, y, text: open('rate') ? `rate ${num('rate')} Hz` : 'rate Hz', align: 'right', tone: 'value' });
+    else if (open(n.key)) out.push({ x, y, text: b.type === 'compare' ? num(n.key) : `${n.label} ${num(n.key)}`, align: 'right', tone: 'value' });
+  });
+
+  // The input from below, then the block's settings.
+  let y = s.h + 13;
+  const x = s.below ? s.below.x + 9 : 0;
+  const align = s.below ? 'left' : 'center';
+  const line = (text: string, tone: Label['tone'] = 'dim') => { out.push({ x, y, text, align, tone }); y += 13; };
   if (b.type === 'delay') {
-    lines.push({ label: `${w.unit} ${w.interp} ${w.storage}` },
-      { label: `${minDelay(b)}..${n('max')}`, value: formatKB(delayBytes(b)) });
+    out.push({ x: x - 18, y, text: 'time', align: 'right', tone: 'dim' });
+    line(`${w.unit} ${w.interp} ${w.storage}`);
+    line(`${minDelay(b)}..${num('max')}  ${formatKB(delayBytes(b))}`);
+  } else if (s.below) {
+    const { key } = s.below;
+    const shown = b.type === 'multiply' && fitsInside(num(key));
+    if (open(key) && !shown) line(`${key} ${num(key)}${unit}`, 'value'); else line(key + (open(key) ? '' : unit));
   }
   if (b.type === 'curve') {
-    const x = `x ${n('xmin')}..${n('xmax')}`;
-    const y = `y ${n('ymin')}..${n('ymax')}`;
-    if (x.length + y.length <= 20) lines.push({ label: x, value: y });
-    else lines.push({ label: x }, { label: y });
-    lines.push({ label: `${w.outside} ${w.join}`, value: n('size') });
+    line(`x ${num('xmin')}..${num('xmax')}`);
+    line(`y ${num('ymin')}..${num('ymax')}`);
+    line(`${w.outside} ${w.join} ${num('size')}`);
   }
-  if (b.type === 'smooth') lines.push({ label: 'unit', value: w.unit! });
-  if (b.type === 'ramp') lines.push({ label: 'rate in Hz' });
-  if (b.type === 'noise') lines.push({ label: 'seed', value: n('seed') });
-  for (const label of limitNotes(b, !!cableInto(p, b.id, 'time'))) if (isWarning(label)) lines.push({ label, loud: true });
-  return lines;
+  if (b.type === 'noise') line(`seed ${num('seed')}`);
+  if (b.type === 'pot') line(formatNumber(p.pots[Number(w.index) - 1]!), 'value');
+  if (b.type === 'toggle') line(String(p.toggles[Number(w.index) - 1]!), 'value');
+  for (const note of limitNotes(b, !open('time'))) if (isWarning(note)) line(note, 'warn');
+  return out;
 }
 
-export function blockHeight(p: Patch, b: Block): number {
-  const lines = textLines(p, b).length;
-  return bodyTop(b) + (b.shape ? PLOT + PAD : 0) + (lines ? lines * LINE + PAD : 0);
-}
+const CHAR = 6.7; // width of one label character
 
-export interface Box { x0: number; y0: number; x1: number; y1: number }
-export const blockBox = (p: Patch, b: Block): Box =>
-  ({ x0: b.x, y0: b.y, x1: b.x + WIDTH, y1: b.y + blockHeight(p, b) });
+/** The symbol with its stubs and text. */
+export function fullBox(p: Patch, b: Block): Box {
+  const box = bodyBox(b);
+  for (const port of portsOf(b)) {
+    box.x0 = Math.min(box.x0, port.tail.x); box.x1 = Math.max(box.x1, port.tail.x); box.y1 = Math.max(box.y1, port.tail.y);
+  }
+  if (['in', 'out', 'noise', 'pot', 'toggle', 'curve'].includes(b.type)) box.y0 -= 24; // the name above
+  for (const l of labelsOf(p, b)) {
+    const w = l.text.length * CHAR;
+    const left = l.align === 'center' ? -w / 2 : (l.align === 'left') !== b.flip ? 0 : -w;
+    const x = b.x + (b.flip ? -l.x : l.x) + left;
+    box.x0 = Math.min(box.x0, x); box.x1 = Math.max(box.x1, x + w); box.y1 = Math.max(box.y1, b.y + l.y + 7);
+  }
+  return box;
+}
 
 export function patchBox(p: Patch): Box | null {
-  const boxes = Object.values(p.blocks).map((b) => blockBox(p, b));
+  const boxes = Object.values(p.blocks).map((b) => fullBox(p, b));
   if (!boxes.length) return null;
   return {
     x0: Math.min(...boxes.map((b) => b.x0)), y0: Math.min(...boxes.map((b) => b.y0)),

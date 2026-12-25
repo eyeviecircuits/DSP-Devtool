@@ -6,11 +6,7 @@ test('place, connect and reopen', async ({ page }) => {
   await page.waitForSelector('body[data-ready]');
   await page.locator('#palette').getByRole('button', { name: 'Noise' }).tap();
   await page.locator('#palette').getByRole('button', { name: 'Add', exact: true }).tap();
-  const [a, b] = await page.evaluate(() => {
-    const { store, canvas } = (window as any).patcher;
-    const { 1: n, 2: m } = store.patch.blocks;
-    return [canvas.toScreen({ x: n.x + 160, y: n.y + 14 }), canvas.toScreen({ x: m.x, y: m.y + 36 })];
-  });
+  const [a, b] = await page.evaluate(() => { const { port } = (window as any).patcher; return [port(1, null), port(2, 0)]; });
   await page.mouse.move(a.x, a.y);
   await page.mouse.down();
   await page.mouse.move(b.x, b.y, { steps: 5 });

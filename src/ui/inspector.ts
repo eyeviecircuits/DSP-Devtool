@@ -1,13 +1,17 @@
-// The panel for the selected block or cable: every number, switch and limit.
+// The bar for the selected block or cable: every number, switch and limit.
 import { BLOCK_DEFS, delayBytes, formatKB, isWarning, limitNotes, numberProblem } from '../model/blocks';
-import type { Block, NumberDef } from '../model/blocks';
+import type { Block, BlockType, NumberDef } from '../model/blocks';
 import { digitAt, formatNumber, leadingPlace, parseNumber, stepAtPlace } from '../model/decimal';
-import { blockName, cableInto, removeBlock, removeCable, setNumber, setPot, setSwitch, setToggle } from '../model/patch';
+import { blockName, cableInto, flipBlock, removeBlock, removeCable, setRoute, setNumber, setPot, setSwitch, setToggle } from '../model/patch';
 import type { Patch } from '../model/patch';
 import type { Store } from '../store';
 import type { Selection } from './canvas';
 
-const COLUMNS = 6;
+const COLUMNS = 7;
+/** The number whose digits show as soon as a block is selected. */
+const FIRST: Partial<Record<BlockType, string>> = {
+  delay: 'time', add: 'b', multiply: 'b', smooth: 'amount', ramp: 'rate', noise: 'seed', compare: 'b', pot: 'position',
+};
 const DRAG_STEP = 16; // points of finger travel per digit step
 
 type Child = Node | string | null;
@@ -34,13 +38,14 @@ interface Field {
 export class Inspector {
   private selection: Selection = null;
   private editing: string | null = null;
+  private keypad = false;
   private typed: string | null = null; // keypad text not yet applied
   private top = 2; // decimal place of the leftmost column
   private refresh: (() => void) | null = null;
   private message = '';
   private frozen = false;
 
-  constructor(private el: HTMLElement, private store: Store, private close: () => void) {
+  constructor(private el: HTMLElement, private pad: HTMLElement, private store: Store, private close: () => void) {
     store.subscribe((e) => (e === 'commit' ? this.render() : this.refresh?.()));
     addEventListener('keydown', (e) => this.key(e));
   }
@@ -49,7 +54,10 @@ export class Inspector {
     this.flush();
     this.selection = s;
     this.editing = null;
-    if (s?.kind === 'block' && s.edit) this.edit(s.edit);
+    this.keypad = false;
+    const b = this.block();
+    if (b && FIRST[b.type] && !cableInto(this.store.patch, b.id, FIRST[b.type]!)) this.edit(FIRST[b.type]!);
+    this.el.scrollLeft = 0;
     this.render();
   }
 
@@ -85,10 +93,10 @@ export class Inspector {
 
   private edit(key: string) {
     this.flush();
-    this.editing = this.editing === key ? null : key;
+    this.editing = key;
     this.typed = null;
     this.message = '';
-    const f = this.editing ? this.field(key) : null;
+    const f = this.field(key);
     if (f) this.top = Math.max(2, leadingPlace(f.get(this.store.patch)));
   }
 
@@ -99,52 +107,64 @@ export class Inspector {
     const p = this.store.patch;
     const gone = !s || (s.kind === 'block' ? !p.blocks[s.id] : !p.cables[s.id]);
     this.el.hidden = gone;
-    const scroll = this.el.scrollTop;
+    const scroll = this.el.scrollLeft;
     this.el.replaceChildren();
+    this.pad.hidden = gone || !this.keypad || !this.editing;
     if (gone) { if (s) { this.selection = null; this.typed = null; this.editing = null; this.close(); } return; }
     if (s.kind === 'cable') this.renderCable(p, s.id); else this.renderBlock(p, p.blocks[s.id]!);
-    this.el.scrollTop = scroll;
+    this.el.scrollLeft = scroll;
+    this.placePad();
   }
 
-  private head(title: string) {
-    this.el.append(h('div', 'panel-head', h('span', 'title', title), button('close', () => { this.flush(); this.close(); })));
+  private head(title: string, ...actions: HTMLElement[]) {
+    this.el.append(h('div', 'group', h('div', 'caption title', title),
+      h('div', 'row', ...actions, button('Close', () => { this.flush(); this.close(); }))));
+  }
+
+  private notes(...lines: [text: string, loud?: boolean][]) {
+    if (lines.length) this.el.append(h('div', 'notes', ...lines.map(([t, loud]) => h('div', loud ? 'loud' : '', t))));
   }
 
   private renderCable(p: Patch, id: number) {
     const c = p.cables[id]!;
-    this.head('Cable');
-    this.el.append(
-      h('div', 'note', `${blockName(p.blocks[c.from]!)} > ${blockName(p.blocks[c.to]!)} ${c.input}`),
-    );
-    if (c.loopDelay) this.el.append(h('div', 'note loud', 'Closed a loop: carries a 1-sample delay.'));
-    this.el.append(button('Delete cable', () => this.store.commit(removeCable(this.store.base, id)), 'delete'));
+    this.head('Cable',
+      button('Delete cable', () => this.store.commit(removeCable(this.store.base, id)), 'delete'),
+      ...(c.route ? [button('Route automatically', () => this.store.commit(setRoute(this.store.base, id, null)))] : []));
+    this.notes([`${blockName(p.blocks[c.from]!)} to ${blockName(p.blocks[c.to]!)} ${c.input}`],
+      ...(c.loopDelay ? [['Closed a loop: carries a 1-sample delay.', true] as [string, boolean]] : []),
+      ['Drag any part of a cable to move it.']);
   }
 
   private renderBlock(p: Patch, b: Block) {
     const d = BLOCK_DEFS[b.type];
-    this.head(blockName(b));
-    for (const n of d.inputs) this.numberRow(p, b, n, cableInto(p, b.id, n.key)?.id ?? null);
+    this.head(blockName(b),
+      button('Flip', () => { this.flush(); this.store.commit(flipBlock(this.store.base, b.id)); }),
+      button('Delete block', () => { this.typed = null; this.store.commit(removeBlock(this.store.base, b.id)); }, 'delete'));
+    // The main number and the switches first. Other inputs, often plugged in, come last.
+    const numbers = [...d.inputs, ...d.numbers.filter((n) => n.key === FIRST[b.type]), ...(b.type === 'pot' ? [{ key: 'position', label: 'position', start: 0 }] : [])];
+    numbers.sort((x, y) => Number(y.key === FIRST[b.type]) - Number(x.key === FIRST[b.type]));
+    const main = numbers[0]?.key === FIRST[b.type] ? numbers.shift() : undefined;
+    if (main) this.numberField(p, b, main, cableInto(p, b.id, main.key)?.id ?? null);
+    if (b.type === 'pot') this.slider(Number(b.switches.index) - 1);
+    if (b.type === 'toggle') {
+      const i = Number(b.switches.index) - 1;
+      this.group('position', this.choices(['-1', '0', '1'], String(p.toggles[i]),
+        (v) => this.store.commit(setToggle(this.store.base, i, Number(v)))));
+    }
     for (const sw of d.switches) {
-      this.el.append(h('div', 'label', sw.label), this.choices(sw.options, b.switches[sw.key]!, (v) => {
+      this.group(sw.label, this.choices(sw.options, b.switches[sw.key]!, (v) => {
         this.flush();
         this.commitSwitch(b, sw.key, v);
       }));
     }
-    for (const n of d.numbers) this.numberRow(p, b, n, null);
-    if (b.type === 'pot') {
-      this.numberRow(p, b, { key: 'position', label: 'position', start: 0 }, null);
-      this.slider(Number(b.switches.index) - 1);
-    }
-    if (b.type === 'toggle') {
-      const i = Number(b.switches.index) - 1;
-      this.el.append(h('div', 'label', 'position'), this.choices(['-1', '0', '1'], String(p.toggles[i]),
-        (v) => this.store.commit(setToggle(this.store.base, i, Number(v)))));
-    }
-    if (b.type === 'delay') this.el.append(h('div', 'note', `memory ${formatKB(delayBytes(b))}`));
-    for (const note of limitNotes(b, !!cableInto(p, b.id, 'time'))) {
-      this.el.append(h('div', isWarning(note) ? 'note loud' : 'note', note));
-    }
-    this.el.append(button('Delete block', () => { this.typed = null; this.store.commit(removeBlock(this.store.base, b.id)); }, 'delete'));
+    for (const n of d.numbers) if (n !== main) this.numberField(p, b, n, null);
+    for (const n of numbers) this.numberField(p, b, n, cableInto(p, b.id, n.key)?.id ?? null);
+    this.notes(...(b.type === 'delay' ? [[`memory ${formatKB(delayBytes(b))}`] as [string]] : []),
+      ...limitNotes(b, !!cableInto(p, b.id, 'time')).map((t) => [t, isWarning(t)] as [string, boolean]));
+  }
+
+  private group(caption: string, ...kids: HTMLElement[]) {
+    this.el.append(h('div', 'group', h('div', 'caption', caption), h('div', 'row', ...kids)));
   }
 
   private commitSwitch(b: Block, key: string, v: string) {
@@ -156,7 +176,7 @@ export class Inspector {
   }
 
   private choices(options: string[], current: string, pick: (v: string) => void): HTMLElement {
-    const row = h('div', options.length > 4 ? 'choices many' : 'choices');
+    const row = h('div', 'choices');
     for (const o of options) {
       const btn = button(o, () => pick(o), o === current ? 'on' : '');
       btn.setAttribute('aria-pressed', String(o === current));
@@ -165,31 +185,33 @@ export class Inspector {
     return row;
   }
 
-  private numberRow(p: Patch, b: Block, n: NumberDef, cable: number | null) {
+  private numberField(p: Patch, b: Block, n: NumberDef, cable: number | null) {
     const f = this.field(n.key)!;
-    const value = h('span', 'value', formatNumber(f.get(p)));
-    const row = h('button', 'number-row', h('span', '', n.label), value);
-    row.type = 'button';
-    row.dataset.key = n.key;
-    row.addEventListener('click', () => { this.edit(n.key); this.render(); });
-    this.el.append(row);
-    if (cable !== null) {
-      const from = blockName(p.blocks[p.cables[cable]!.from]!);
-      this.el.append(h('div', 'note', `Using ${from}. This number applies when unplugged.`),
-        button('Unplug', () => { this.flush(); this.store.commit(removeCable(this.store.base, cable)); }));
-    }
-    if (this.editing === n.key) this.numberEditor(f, value);
-    else if (b.type === 'pot') this.refresh = () => { value.textContent = formatNumber(f.get(this.store.patch)); };
+    const active = this.editing === n.key;
+    const value = h('button', active ? 'number on-edit' : 'number', formatNumber(f.get(p)));
+    value.type = 'button';
+    value.dataset.key = n.key;
+    value.setAttribute('aria-label', `${n.label} value`);
+    value.addEventListener('click', () => {
+      if (active) this.keypad = !this.keypad; else { this.edit(n.key); this.keypad = true; }
+      this.render();
+    });
+    const kids: HTMLElement[] = [value];
+    if (active) kids.push(this.digits(f, value));
+    if (cable !== null) kids.push(button('Unplug', () => { this.flush(); this.store.commit(removeCable(this.store.base, cable)); }));
+    const from = cable === null ? '' : ` < ${blockName(p.blocks[p.cables[cable]!.from]!)}, unplugged value:`;
+    this.group(n.label + from, ...kids);
+    if (!active && b.type === 'pot') this.refresh = () => { value.textContent = formatNumber(f.get(this.store.patch)); };
   }
 
-  private numberEditor(f: Field, rowValue: HTMLElement) {
+  private digits(f: Field, value: HTMLElement): HTMLElement {
     const digits: [HTMLElement, number][] = [];
     const columns = h('div', 'columns');
     columns.append(button('<', () => { this.top++; this.render(); }, 'shift'));
     for (let i = 0; i < COLUMNS; i++) {
       const place = this.top - i;
       const digit = h('span', 'digit');
-      const col = h('div', 'column', digit, h('span', 'place', placeName(place)));
+      const col = h('div', place === -1 && i ? 'column point' : 'column', digit, h('span', 'place', placeName(place)));
       col.dataset.place = String(place);
       digits.push([digit, place]);
       this.dragDigit(col, place, f);
@@ -197,22 +219,34 @@ export class Inspector {
     }
     columns.append(button('>', () => { this.top--; this.render(); }, 'shift'));
 
-    const note = h('div', 'note loud');
+    const note = h('div', 'loud');
+    this.pad.replaceChildren(note);
+    for (const k of ['7', '8', '9', 'del', '4', '5', '6', '+/-', '1', '2', '3', 'clear', '0', '.', 'ok']) {
+      this.pad.append(button(k, () => this.press(k), k === 'ok' ? 'wide' : ''));
+    }
+    const lead = () => leadingPlace(f.get(this.store.patch));
     const refresh = () => {
       const v = f.get(this.store.patch);
-      rowValue.textContent = this.typed ?? formatNumber(v);
-      rowValue.classList.toggle('typing', this.typed !== null);
-      for (const [el, place] of digits) el.textContent = String(digitAt(v, place));
+      value.textContent = this.typed ?? formatNumber(v);
+      value.classList.toggle('typing', this.typed !== null);
+      for (const [el, place] of digits) {
+        el.textContent = String(digitAt(v, place));
+        el.classList.toggle('unused', place > Math.max(0, lead()));
+      }
       note.textContent = this.message;
+      if (this.message) this.pad.hidden = false;
     };
     this.refresh = refresh;
-
-    const pad = h('div', 'keypad');
-    for (const k of ['7', '8', '9', 'del', '4', '5', '6', '+/-', '1', '2', '3', 'clear', '0', '.', 'ok']) {
-      pad.append(button(k, () => this.press(k), k === 'ok' ? 'wide' : ''));
-    }
-    this.el.append(columns, note, pad);
     refresh();
+    return columns;
+  }
+
+  /** The keypad opens above the number it edits. */
+  private placePad() {
+    const anchor = this.el.querySelector('.on-edit');
+    if (this.pad.hidden || !anchor) return;
+    this.pad.style.left = `${Math.max(8, Math.min(innerWidth - this.pad.offsetWidth - 8, anchor.getBoundingClientRect().left))}px`;
+    this.pad.style.bottom = `${innerHeight - this.el.getBoundingClientRect().top + 8}px`;
   }
 
   private dragDigit(col: HTMLElement, place: number, f: Field) {
@@ -283,7 +317,7 @@ export class Inspector {
       bar.addEventListener('pointerup', () => this.store.commit(this.store.patch), { once: true });
       bar.addEventListener('pointercancel', () => this.store.cancel(), { once: true });
     });
-    this.el.append(bar);
+    this.group('drag to set', bar);
   }
 
   private press(k: string) {

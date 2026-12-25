@@ -1,0 +1,152 @@
+// Draws the blocks as signal-flow symbols.
+import type { Block } from '../model/blocks';
+import { formatNumber } from '../model/decimal';
+import { cableInto } from '../model/patch';
+import type { Patch } from '../model/patch';
+import { bodyBox, fitsInside, labelsOf, portsOf } from './geometry';
+import type { Point, Port } from './geometry';
+
+export interface Colors { bg: string; grid: string; line: string; dim: string; accent: string }
+type Ctx = CanvasRenderingContext2D;
+
+export const MONO = 'ui-monospace, Menlo, monospace';
+const MATH = '"STIX Two Text", "Times New Roman", "Liberation Serif", serif';
+
+type Run = [text: string, style?: 'italic' | 'sup' | 'sub'];
+/** Math lettering, centred on x. Shrinks to fit maxWidth. */
+export function math(ctx: Ctx, runs: Run[], x: number, y: number, size: number, maxWidth = Infinity) {
+  const font = (s?: string) => `${s === 'italic' ? 'italic ' : ''}${s === 'sup' || s === 'sub' ? size * 0.66 : size}px ${MATH}`;
+  const widths = runs.map(([t, s]) => { ctx.font = font(s); return ctx.measureText(t).width; });
+  const total = widths.reduce((a, b) => a + b, 0);
+  if (total > maxWidth) { math(ctx, runs, x, y, size * maxWidth / total); return; }
+  let at = x - total / 2;
+  ctx.textAlign = 'left';
+  runs.forEach(([t, s], i) => {
+    ctx.font = font(s);
+    ctx.fillText(t, at, y + (s === 'sup' ? -size * 0.34 : s === 'sub' ? size * 0.26 : 0));
+    at += widths[i]!;
+  });
+}
+
+export function arrow(ctx: Ctx, from: Point, tip: Point) {
+  const l = Math.hypot(tip.x - from.x, tip.y - from.y) || 1;
+  const x = (tip.x - from.x) / l;
+  const y = (tip.y - from.y) / l;
+  ctx.beginPath();
+  ctx.moveTo(tip.x, tip.y);
+  ctx.lineTo(tip.x - x * 9 - y * 3.6, tip.y - y * 9 + x * 3.6);
+  ctx.lineTo(tip.x - x * 9 + y * 3.6, tip.y - y * 9 - x * 3.6);
+  ctx.fill();
+}
+
+const minus = (s: string) => s.replace(/-/g, '\u2212');
+
+function delayRuns(p: Patch, b: Block): Run[] {
+  if (cableInto(p, b.id, 'time')) return [['z', 'italic'], ['\u2212M', 'sup']];
+  const t = b.numbers.time!;
+  const text = minus(formatNumber(t));
+  return [['z', 'italic'], [`\u2212${t < 0 ? `(${text})` : text}${b.switches.unit === 'ms' ? ' ms' : ''}`, 'sup']];
+}
+
+/** The symbol alone, without stubs or text beside it. */
+export function drawSymbol(ctx: Ctx, p: Patch, b: Block, c: Colors, width: number, color = c.line) {
+  const { x, y } = b;
+  const d = b.flip ? -1 : 1;
+  const k = bodyBox(b);
+  ctx.lineWidth = width;
+  ctx.strokeStyle = color;
+  ctx.fillStyle = c.bg;
+  ctx.textBaseline = 'middle';
+  const path = (pts: number[][], fill = false, close = false) => {
+    ctx.beginPath();
+    for (const [u, v] of pts) ctx.lineTo(x + d * u!, y + v!);
+    if (close) ctx.closePath();
+    if (fill) ctx.fill();
+    ctx.stroke();
+  };
+  const circle = (u: number, v: number, r: number, fill = c.bg) => {
+    ctx.beginPath(); ctx.arc(x + d * u, y + v, r, 0, Math.PI * 2);
+    ctx.fillStyle = fill; ctx.fill(); ctx.stroke(); ctx.fillStyle = c.bg;
+  };
+  const box = () => { ctx.fillRect(k.x0, k.y0, k.x1 - k.x0, k.y1 - k.y0); ctx.strokeRect(k.x0, k.y0, k.x1 - k.x0, k.y1 - k.y0); };
+  const ink = () => { ctx.fillStyle = color; };
+  const over = y - (k.y1 - k.y0) / 2 - 12;
+
+  switch (b.type) {
+    case 'in': circle(0, 0, 5); ink(); math(ctx, [['x', 'italic'], ['['], ['n', 'italic'], [']']], x, y - 22, 20); break;
+    case 'out': circle(0, 0, 5); ink(); math(ctx, [['y', 'italic'], ['['], ['n', 'italic'], [']']], x, y - 22, 20); break;
+    case 'delay': box(); ink(); math(ctx, delayRuns(p, b), x, y + 3, 23, 118); break;
+    case 'add': circle(0, 0, 22); path([[-9, 0], [9, 0]]); path([[0, -9], [0, 9]]); break;
+    case 'multiply':
+      if (cableInto(p, b.id, 'b')) { circle(0, 0, 22); path([[-7, -7], [7, 7]]); path([[7, -7], [-7, 7]]); } else {
+        path([[-22, -24], [22, 0], [-22, 24]], true, true);
+        const text = formatNumber(b.numbers.b!);
+        if (fitsInside(text)) { ink(); ctx.font = `11px ${MONO}`; ctx.textAlign = 'center'; ctx.fillText(text, x - d * 9, y + 1); }
+      }
+      break;
+    case 'curve': {
+      box();
+      ctx.save();
+      ctx.lineWidth = width * 0.6; ctx.strokeStyle = c.dim;
+      ctx.beginPath(); ctx.moveTo(k.x0 + 6, y); ctx.lineTo(k.x1 - 6, y); ctx.moveTo(x, k.y0 + 5); ctx.lineTo(x, k.y1 - 5); ctx.stroke();
+      ctx.restore();
+      ctx.beginPath();
+      for (const [u, v] of b.shape!.points) ctx.lineTo(k.x0 + 6 + u * (k.x1 - k.x0 - 12), k.y1 - 5 - v * (k.y1 - k.y0 - 10));
+      ctx.stroke();
+      ink(); math(ctx, [['f', 'italic'], ['('], ['x', 'italic'], [')']], x, over, 17);
+      break;
+    }
+    case 'smooth':
+      box();
+      ctx.beginPath(); ctx.moveTo(x - 32, y - 10); ctx.lineTo(x - 8, y - 10); ctx.bezierCurveTo(x + 8, y - 10, x + 10, y + 13, x + 30, y + 13); ctx.stroke();
+      break;
+    case 'ramp': box(); ctx.beginPath(); [[-26, 11], [-3, -11], [-3, 11], [20, -11], [20, 11]].forEach(([u, v]) => ctx.lineTo(x + u!, y + v!)); ctx.stroke(); break;
+    case 'noise':
+      circle(0, 0, 22);
+      ctx.beginPath(); [[-14, 0], [-11, -7], [-7, 5], [-3, -10], [1, 8], [5, -4], [8, 4], [12, -1]].forEach(([u, v]) => ctx.lineTo(x + u!, y + v!)); ctx.stroke();
+      ink(); math(ctx, [['w', 'italic'], ['['], ['n', 'italic'], [']']], x, over, 18);
+      break;
+    case 'compare':
+      path([[-22, -38], [44, 0], [-22, 38]], true, true); ink();
+      math(ctx, [['a', 'italic'], [' > '], ['b', 'italic']], x + d * 2, y, 15);
+      break;
+    case 'hold':
+      box(); path([[-44, 0], [-18, 0], [4, -13]]); path([[8, 0], [44, 0]]);
+      path([[24, 0], [24, 6]]); path([[17, 6], [31, 6]]); path([[17, 10], [31, 10]]); path([[24, 10], [24, 16]]);
+      break;
+    case 'pot':
+      circle(0, 0, 22);
+      ctx.beginPath(); ctx.moveTo(x - 15, y + 15); ctx.lineTo(x + 15, y - 15); ctx.stroke();
+      ink(); arrow(ctx, { x, y }, { x: x + 20, y: y - 20 });
+      math(ctx, [['p', 'italic'], [b.switches.index!, 'sub']], x, over - 3, 20);
+      break;
+    case 'toggle': {
+      const at = -(p.toggles[Number(b.switches.index) - 1] ?? 0);
+      path([[12, 0], [22, 0]]); path([[8, 0], [at ? -12 : -17, at * 15]]);
+      circle(-14, -16, 3.5); circle(-19, 0, 3.5); circle(-14, 16, 3.5); circle(8, 0, 3.5, color);
+      ink(); math(ctx, [['t', 'italic'], [b.switches.index!, 'sub']], x, over - 3, 20);
+    }
+  }
+}
+
+/** Lines out to the ports nothing is plugged into, and the text beside the symbol. */
+export function drawExtras(ctx: Ctx, p: Patch, b: Block, c: Colors, width: number, used: (port: Port) => boolean, text: boolean) {
+  ctx.lineWidth = width;
+  for (const port of portsOf(b)) {
+    if (used(port)) continue;
+    ctx.strokeStyle = ctx.fillStyle = c.line;
+    // The gain triangle's lower edge is higher than the multiplier circle's.
+    const tip = b.type === 'multiply' && port.below ? { x: port.tip.x, y: b.y + 13 } : port.tip;
+    ctx.beginPath(); ctx.moveTo(tip.x, tip.y); ctx.lineTo(port.tail.x, port.tail.y); ctx.stroke();
+    if (port.input !== null) arrow(ctx, port.tail, tip);
+  }
+  if (!text) return;
+  ctx.font = `11px ${MONO}`;
+  ctx.textBaseline = 'middle';
+  for (const l of labelsOf(p, b)) {
+    ctx.textAlign = l.align === 'center' ? 'center' : (l.align === 'left') !== b.flip ? 'left' : 'right';
+    ctx.fillStyle = l.tone === 'warn' ? c.accent : l.tone === 'dim' ? c.dim : c.line;
+    ctx.fillText(l.text, b.x + (b.flip ? -l.x : l.x), b.y + l.y);
+  }
+  ctx.textAlign = 'left';
+}

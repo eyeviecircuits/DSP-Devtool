@@ -1,31 +1,37 @@
 // Draws the patch and turns touches into edits.
-import { BLOCK_DEFS } from '../model/blocks';
+import { GRID, newBlock, snap } from '../model/blocks';
 import type { Block, BlockType } from '../model/blocks';
-import { addBlock, blockName, blocksOf, cableInto, cablesOf, connect, moveBlock, removeCable } from '../model/patch';
-import type { Patch } from '../model/patch';
-import type { Store } from '../store';
 import {
-  HEAD, LINE, PLOT, WIDTH, blockBox, blockHeight, bodyTop, cableCurve, cableEnds, curveAt, inputPort,
-  inputValue, outputPort, patchBox, portsOf, rowAt, textLines,
-} from './geometry';
+  addBlock, blockName, blocksOf, cableInto, cablesOf, connect, flipBlock, insertInto, moveBlock, removeCable, seriesInput, setRoute,
+} from '../model/patch';
+import type { Cable, Patch } from '../model/patch';
+import type { Store } from '../store';
+import { bodyBox, findPort, fullBox, patchBox, portsOf } from './geometry';
 import type { Box, Point, Port } from './geometry';
+import { branchDots, moveSegment, nearestSegment, routeAll } from './routing';
+import type { Route } from './routing';
+import { MONO, arrow, drawExtras, drawSymbol, math } from './symbols';
 
 const TOUCH = 22; // half of a 44 pt target
 const SLOP = 8; // movement before a press becomes a drag
 const SNAP = 44; // how close a dragged cable end must be to a port
 const ZOOM_MIN = 0.1;
 const ZOOM_MAX = 4;
-const GRID = 44;
+const ONTO = 16; // how close a block's centre must be to a cable to join it, in canvas units
 
 export interface View { x: number; y: number; z: number }
-export type Selection = { kind: 'block'; id: number; edit?: string } | { kind: 'cable'; id: number } | null;
+export type Selection = { kind: 'block'; id: number; } | { kind: 'cable'; id: number } | null;
 
-type Hit = { kind: 'port'; port: Port } | { kind: 'block'; id: number; row: string | null } | { kind: 'cable'; id: number } | { kind: 'none' };
+type Hit = { kind: 'port'; port: Port } | { kind: 'block'; id: number } | { kind: 'cable'; id: number; segment: number } | { kind: 'none' };
+
+/** A cable that a dragged block would join, and which way that part of it runs. */
+type Splice = { cable: number; left: boolean };
 
 type Gesture =
   | { kind: 'idle' }
   | { kind: 'press'; id: number; at: Point; hit: Hit }
   | { kind: 'move'; id: number; at: Point; block: Block }
+  | { kind: 'segment'; id: number; cable: number; turns: number[]; segment: number }
   | { kind: 'cable'; id: number; to: Point; source: Port; base: Patch; target: Port | null }
   | { kind: 'pinch'; a: number; b: number; mid: Point; dist: number; view: View }
   | { kind: 'spent' }; // wait for every finger to lift
@@ -47,15 +53,21 @@ export class PatchCanvas {
   private gesture: Gesture = { kind: 'idle' };
   private armed: Port | null = null; // tapped port waiting for its partner
   private ghost: { type: BlockType; at: Point } | null = null;
+  private splice: Splice | null = null;
+  private routes = new Map<number, Route>();
+  private routed = '';
+  private dots: Point[] = [];
   private queued = false;
-  private colors = { bg: '', grid: '', line: '', dim: '', fill: '', accent: '' };
+  colors = { bg: '', grid: '', line: '', dim: '', accent: '' };
+  onColors: () => void = () => {};
 
   constructor(private el: HTMLCanvasElement, private store: Store) {
     this.ctx = el.getContext('2d', { alpha: false })!;
     store.subscribe((e) => {
       // If the patch changed under a gesture (undo, delete), that gesture no longer applies.
-      if (e === 'commit' && ['press', 'move', 'cable'].includes(this.gesture.kind)) this.gesture = { kind: 'spent' };
+      if (e === 'commit' && ['press', 'move', 'cable', 'segment'].includes(this.gesture.kind)) this.gesture = { kind: 'spent' };
       if (this.armed && !store.patch.blocks[this.armed.block]) this.armed = null;
+      this.route(e === 'preview' && this.gesture.kind === 'move' ? this.gesture.block.id : undefined);
       this.redraw();
     });
     el.addEventListener('pointerdown', (e) => this.down(e));
@@ -99,19 +111,19 @@ export class PatchCanvas {
     const b = this.store.patch.blocks[id];
     if (!b) return;
     const a = this.clearArea();
-    const z = Math.max(this.view.z, 0.6);
-    const box = blockBox(this.store.patch, b);
-    this.setView({ x: (a.x0 + a.x1) / 2 - (box.x0 + box.x1) / 2 * z, y: (a.y0 + a.y1) / 2 - (box.y0 + box.y1) / 2 * z, z });
+    const z = Math.max(this.view.z, 0.8);
+    this.setView({ x: (a.x0 + a.x1) / 2 - b.x * z, y: (a.y0 + a.y1) / 2 - b.y * z, z });
   }
 
-  /** Slide a block out from under the panels if they cover it. */
+  /** Slide a block out from under the bar if it covers it. */
   reveal(id: number) {
     const b = this.store.patch.blocks[id];
     if (!b) return;
     const area = this.clearArea();
-    const at = this.toScreen(b);
-    const over = at.x + WIDTH * this.view.z + 30 - area.x1;
-    if (over > 0) this.setView({ ...this.view, x: this.view.x - Math.min(over, Math.max(0, at.x - area.x0 - 10)) });
+    const box = fullBox(this.store.patch, b);
+    const over = box.y1 * this.view.z + this.view.y + 8 - area.y1;
+    const room = box.y0 * this.view.z + this.view.y - area.y0 - 8;
+    if (over > 0) this.setView({ ...this.view, y: this.view.y - Math.min(over, Math.max(0, room)) });
   }
 
   private resize() {
@@ -124,6 +136,7 @@ export class PatchCanvas {
   private readColors() {
     const css = getComputedStyle(document.documentElement);
     for (const k of Object.keys(this.colors) as (keyof typeof this.colors)[]) this.colors[k] = css.getPropertyValue(`--${k}`).trim();
+    this.onColors();
     this.redraw();
   }
 
@@ -133,92 +146,138 @@ export class PatchCanvas {
   addAtCentre(type: BlockType) {
     const area = this.clearArea();
     const mid = this.toWorld({ x: (area.x0 + area.x1) / 2, y: (area.y0 + area.y1) / 2 });
-    const { patch, id } = addBlock(this.store.base, type, 0, 0);
-    const h = blockHeight(patch, patch.blocks[id]!);
-    const others = blocksOf(this.store.base).map((b) => blockBox(this.store.base, b));
-    const free = (x: number, y: number) => others.every((o) =>
-      x + WIDTH + 40 <= o.x0 || x >= o.x1 + 40 || y + h + 20 <= o.y0 || y >= o.y1 + 20);
-    const x0 = Math.round(mid.x - WIDTH / 2);
-    const y0 = Math.round(mid.y - h / 2);
+    const { patch, id } = addBlock(this.store.base, type, snap(mid.x), snap(mid.y));
+    const { x: x0, y: y0 } = patch.blocks[id]!;
+    const box = fullBox(patch, patch.blocks[id]!);
+    const others = blocksOf(this.store.base).map((b) => fullBox(this.store.base, b));
+    const free = (dx: number, dy: number) => others.every((o) =>
+      box.x1 + dx + 8 <= o.x0 || box.x0 + dx >= o.x1 + 8 || box.y1 + dy + 8 <= o.y0 || box.y0 + dy >= o.y1 + 8);
     for (let ring = 0; ; ring++) {
       let best: Point | null = null;
       for (let i = -ring; i <= ring; i++) for (let j = -ring; j <= ring; j++) {
         if (Math.max(Math.abs(i), Math.abs(j)) !== ring) continue;
-        const p = { x: x0 + i * 62, y: y0 + j * 44 };
-        if (free(p.x, p.y) && (!best || Math.hypot(p.x - x0, p.y - y0) < Math.hypot(best.x - x0, best.y - y0))) best = p;
+        const d = { x: i * GRID * 2, y: j * GRID * 2 };
+        if (free(d.x, d.y) && (!best || Math.hypot(d.x, d.y) < Math.hypot(best.x, best.y))) best = d;
       }
-      if (best) { this.store.commit(moveBlock(patch, id, best.x, best.y)); return; }
+      if (best) { this.store.commit(moveBlock(patch, id, x0 + best.x, y0 + best.y)); return; }
     }
   }
 
   setGhost(type: BlockType | null, at: Point = { x: 0, y: 0 }) {
     this.ghost = type ? { type, at } : null;
+    const w = this.toWorld(at);
+    this.splice = type ? this.findSplice(newBlock(0, type, w.x, w.y)) : null;
     this.redraw();
   }
 
   dropGhost() {
     if (!this.ghost) return;
     const { type, at } = this.ghost;
-    this.ghost = null;
+    const { splice } = this;
+    this.ghost = this.splice = null;
     const w = this.toWorld(at);
-    this.store.commit(addBlock(this.store.base, type, Math.round(w.x - WIDTH / 2), Math.round(w.y - HEAD / 2)).patch);
+    const { patch, id } = addBlock(this.store.base, type, snap(w.x), snap(w.y));
+    this.store.commit(this.joinCable(patch, id, splice));
   }
 
-  // --- Finding what was touched --------------------------------------------
+  // --- Placing a block in series --------------------------------------------
 
-  private nearestPort(at: Point, accept: (p: Port) => boolean, reach: number, trimInside: boolean): Port | null {
-    let best: Port | null = null;
-    let bestDist = Infinity;
-    // When zoomed far out, keep the middle of a block free for moving it.
-    const inside = trimInside ? Math.min(reach, WIDTH * this.view.z * 0.3) : reach;
-    for (const b of blocksOf(this.store.patch)) for (const port of portsOf(b)) {
-      if (!accept(port)) continue;
-      const s = this.toScreen(port);
-      const inward = port.input === null ? s.x - at.x : at.x - s.x;
-      const dist = Math.hypot(s.x - at.x, s.y - at.y);
-      if (dist <= reach && inward <= inside && dist < bestDist) { best = port; bestDist = dist; }
+  private findSplice(b: Block): Splice | null {
+    const p = this.store.base;
+    if (!seriesInput(p, b)) return null;
+    let best: Splice | null = null;
+    let near = ONTO;
+    for (const c of cablesOf(p)) {
+      if (c.from === b.id || c.to === b.id) continue;
+      const pts = this.routes.get(c.id)?.points ?? [];
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const [u, v] = [pts[i]!, pts[i + 1]!];
+        const x = Math.min(Math.max(b.x, Math.min(u.x, v.x)), Math.max(u.x, v.x));
+        const y = Math.min(Math.max(b.y, Math.min(u.y, v.y)), Math.max(u.y, v.y));
+        const d = Math.hypot(b.x - x, b.y - y);
+        if (d < near) { near = d; best = { cable: c.id, left: v.x < u.x || (v.x === u.x && b.flip) }; }
+      }
     }
     return best;
   }
 
-  private blockAt(at: Point): Block | null {
-    const w = this.toWorld(at);
+  /** Splice a block into the cable it was dropped on, facing the way the cable runs. */
+  private joinCable(p: Patch, id: number, s: Splice | null): Patch {
+    if (!s) return p;
+    return insertInto(p.blocks[id]!.flip === s.left ? p : flipBlock(p, id), id, s.cable);
+  }
+
+  // --- Cable paths ----------------------------------------------------------
+
+  /** Work out cable paths again if anything they depend on changed. */
+  private route(moved?: number) {
     const p = this.store.patch;
-    return blocksOf(p).reverse().find((b) =>
-      w.x >= b.x && w.x <= b.x + WIDTH && w.y >= b.y && w.y <= b.y + blockHeight(p, b)) ?? null;
+    const key = JSON.stringify([Object.values(p.blocks).map((b) => [b.id, b.type, b.x, b.y, b.flip]),
+      cablesOf(p).map((c) => [c.id, c.from, c.to, c.input, c.route]), moved]);
+    if (key === this.routed) return;
+    this.routed = key;
+    this.routes = routeAll(p, this.routes, moved);
+    this.dots = branchDots(p, this.routes);
+  }
+
+  // --- Finding what was touched --------------------------------------------
+
+  private nearestPort(at: Point, accept: (p: Port) => boolean, reach: number): Port | null {
+    let best: Port | null = null;
+    let near = reach;
+    for (const b of blocksOf(this.store.patch)) for (const port of portsOf(b)) {
+      if (!accept(port)) continue;
+      const s = this.toScreen(port.tail);
+      const d = Math.hypot(s.x - at.x, s.y - at.y);
+      if (d <= near) { best = port; near = d; }
+    }
+    return best;
+  }
+
+  /** The block under a point, allowing `slack` screen points around small symbols. */
+  private blockAt(at: Point, slack = 0): Block | null {
+    const w = this.toWorld(at);
+    let best: Block | null = null;
+    let near = Infinity;
+    for (const b of blocksOf(this.store.patch)) {
+      const k = bodyBox(b);
+      const dx = Math.max(k.x0 - w.x, w.x - k.x1, 0) * this.view.z;
+      const dy = Math.max(k.y0 - w.y, w.y - k.y1, 0) * this.view.z;
+      const d = Math.hypot(dx, dy);
+      if (d <= slack && d <= near) { best = b; near = d; }
+    }
+    return best;
   }
 
   private hit(at: Point): Hit {
-    const port = this.nearestPort(at, () => true, TOUCH, true);
+    const on = this.blockAt(at);
+    if (on) return { kind: 'block', id: on.id };
+    const port = this.nearestPort(at, () => true, TOUCH);
     if (port) return { kind: 'port', port };
-    const block = this.blockAt(at);
-    if (block) {
-      const row = rowAt(block, this.toWorld(at).y - block.y);
-      return { kind: 'block', id: block.id, row: BLOCK_DEFS[block.type].inputs[row]?.key ?? null };
-    }
     const p = this.store.patch;
-    let best = TOUCH;
-    let found: number | null = null;
+    let found: Hit | null = null;
+    let near = TOUCH / this.view.z;
     for (const c of cablesOf(p)) {
-      const curve = cableCurve(...cableEnds(p, c));
-      for (let i = 0; i <= 40; i++) {
-        const s = this.toScreen(curveAt(curve, i / 40));
-        const dist = Math.hypot(s.x - at.x, s.y - at.y);
-        if (dist < best) { best = dist; found = c.id; }
-      }
+      const r = this.routes.get(c.id);
+      if (!r) continue;
+      const { segment, distance } = nearestSegment(p, c, r, this.toWorld(at));
+      if (distance < near) { near = distance; found = { kind: 'cable', id: c.id, segment }; }
     }
-    return found === null ? { kind: 'none' } : { kind: 'cable', id: found };
+    if (found) return found;
+    const close = this.blockAt(at, TOUCH);
+    return close ? { kind: 'block', id: close.id } : { kind: 'none' };
   }
 
   /** The port a dragged cable would join: the closest one, or the best one on the block underneath. */
   private cableTarget(source: Port, at: Point): Port | null {
     const accept = (p: Port) => (p.input === null) !== (source.input === null);
-    const near = this.nearestPort(at, accept, SNAP, false);
-    if (near) return near;
     const block = this.blockAt(at);
-    if (!block) return null;
-    const y = this.toWorld(at).y;
-    return portsOf(block).filter(accept).sort((a, b) => Math.abs(a.y - y) - Math.abs(b.y - y))[0] ?? null;
+    const w = this.toWorld(at);
+    if (block) {
+      const d = (q: Port) => Math.hypot(q.tip.x - w.x, q.tip.y - w.y);
+      return portsOf(block).filter(accept).sort((a, b) => d(a) - d(b))[0] ?? null;
+    }
+    return this.nearestPort(at, accept, SNAP);
   }
 
   // --- Touches --------------------------------------------------------------
@@ -281,7 +340,11 @@ export class PatchCanvas {
     if (g.kind === 'move' && g.id === e.pointerId) {
       const { z } = this.view;
       this.store.preview(moveBlock(this.store.base, g.block.id,
-        Math.round(g.block.x + (at.x - g.at.x) / z), Math.round(g.block.y + (at.y - g.at.y) / z)));
+        snap(g.block.x + (at.x - g.at.x) / z), snap(g.block.y + (at.y - g.at.y) / z)));
+      this.splice = this.findSplice(this.store.patch.blocks[g.block.id]!);
+    } else if (g.kind === 'segment' && g.id === e.pointerId) {
+      const p = this.store.base;
+      this.store.preview(setRoute(p, g.cable, moveSegment(p, p.cables[g.cable]!, g.turns, g.segment, this.toWorld(at))));
     } else if (g.kind === 'cable' && g.id === e.pointerId) {
       g.to = at;
       g.target = this.cableTarget(g.source, at);
@@ -292,11 +355,12 @@ export class PatchCanvas {
   private startDrag(at: Point, hit: Hit, id: number): Gesture {
     this.armed = null;
     if (hit.kind === 'block') return { kind: 'move', id, at, block: this.store.base.blocks[hit.id]! };
+    if (hit.kind === 'cable') return { kind: 'segment', id, cable: hit.id, turns: this.routes.get(hit.id)!.turns, segment: hit.segment };
     if (hit.kind !== 'port') return { kind: 'spent' };
     // Dragging a connected input picks up the end of its cable.
     const p = this.store.base;
     const held = hit.port.input !== null ? cableInto(p, hit.port.block, hit.port.input) : undefined;
-    const source = held ? outputPort(p.blocks[held.from]!)! : hit.port;
+    const source = held ? findPort(p.blocks[held.from]!, null) : hit.port;
     const base = held ? removeCable(p, held.id) : p;
     return { kind: 'cable', id, to: at, source, base, target: null };
   }
@@ -306,7 +370,11 @@ export class PatchCanvas {
     const g = this.gesture;
     this.gesture = { kind: this.pointers.size ? 'spent' : 'idle' };
     if (g.kind === 'press') this.tap(g.hit);
-    else if (g.kind === 'move') this.store.commit(this.store.patch);
+    else if (g.kind === 'move') {
+      const { splice } = this;
+      this.splice = null;
+      this.store.commit(this.joinCable(this.store.patch, g.block.id, splice));
+    } else if (g.kind === 'segment') this.store.commit(this.store.patch);
     else if (g.kind === 'cable') this.store.commit(g.target ? join(g.base, g.source, g.target) : g.base);
     this.redraw();
   }
@@ -318,7 +386,7 @@ export class PatchCanvas {
     this.redraw();
   }
 
-  private abandon() { this.store.cancel(); }
+  private abandon() { this.splice = null; this.store.cancel(); }
 
   /** Drop any half-finished gesture, for example when undo is tapped mid-drag. */
   reset() {
@@ -339,10 +407,8 @@ export class PatchCanvas {
       return;
     }
     this.armed = null;
-    if (hit.kind === 'block') {
-      const edit = hit.row && !cableInto(this.store.patch, hit.id, hit.row) ? hit.row : undefined;
-      this.select({ kind: 'block', id: hit.id, edit });
-    } else this.select(hit.kind === 'cable' ? { kind: 'cable', id: hit.id } : null);
+    if (hit.kind === 'block') this.select({ kind: 'block', id: hit.id });
+    else this.select(hit.kind === 'cable' ? { kind: 'cable', id: hit.id } : null);
   }
 
   select(s: Selection) {
@@ -404,158 +470,114 @@ export class PatchCanvas {
     this.drawGrid(w, h);
 
     ctx.setTransform(dpr * v.z, 0, 0, dpr * v.z, dpr * v.x, dpr * v.y);
-    ctx.textBaseline = 'middle';
+    const thin = Math.max(1.5, 1 * px);
+    const stroke = (pts: Point[]) => { ctx.beginPath(); for (const q of pts) ctx.lineTo(q.x, q.y); ctx.stroke(); };
+    ctx.lineJoin = 'miter';
+
+    // Plain cables go down as one path, so shared stretches aren't drawn twice as dark.
+    const plain = new Path2D();
+    const special: [Cable, Point[]][] = [];
+    ctx.fillStyle = ctx.strokeStyle = c.line;
+    ctx.lineWidth = thin;
+    for (const cable of cablesOf(p)) {
+      const pts = this.routes.get(cable.id)?.points;
+      if (!pts) continue;
+      if (cable.loopDelay || this.splice?.cable === cable.id || (this.selection?.kind === 'cable' && this.selection.id === cable.id)) {
+        special.push([cable, pts]);
+        continue;
+      }
+      pts.forEach((q, i) => (i ? plain.lineTo(q.x, q.y) : plain.moveTo(q.x, q.y)));
+      arrow(ctx, pts.at(-2)!, pts.at(-1)!);
+    }
+    ctx.stroke(plain);
+    for (const [cable, pts] of special) {
+      const picked = this.selection?.kind === 'cable' && this.selection.id === cable.id;
+      const onto = this.splice?.cable === cable.id;
+      ctx.strokeStyle = ctx.fillStyle = cable.loopDelay || onto ? c.accent : c.line;
+      ctx.lineWidth = picked || onto ? thin * 2.5 : thin;
+      stroke(pts);
+      arrow(ctx, pts.at(-2)!, pts.at(-1)!);
+      if (cable.loopDelay) this.drawLoopDelay(pts, thin);
+    }
+    ctx.fillStyle = c.line;
+    for (const d of this.dots) { ctx.beginPath(); ctx.arc(d.x, d.y, 3.5, 0, Math.PI * 2); ctx.fill(); }
+
     const tl = this.toWorld({ x: 0, y: 0 });
     const br = this.toWorld({ x: w, y: h });
-
-    for (const cable of cablesOf(p)) {
-      const curve = cableCurve(...cableEnds(p, cable));
-      const picked = this.selection?.kind === 'cable' && this.selection.id === cable.id;
-      ctx.strokeStyle = cable.loopDelay ? c.accent : c.line;
-      ctx.lineWidth = (picked ? 3.5 : 1.25) * px;
-      ctx.setLineDash(cable.loopDelay ? [7 * px, 4 * px] : []);
-      this.stroke(curve);
-      ctx.setLineDash([]);
-    }
-
+    const plugged = new Set(cablesOf(p).flatMap((k) => [`${k.from}`, `${k.to} ${k.input}`]));
+    const used = (q: Port) => plugged.has(q.input === null ? `${q.block}` : `${q.block} ${q.input}`);
     for (const b of blocksOf(p)) {
-      const height = blockHeight(p, b);
-      if (b.x > br.x + 20 || b.x + WIDTH < tl.x - 20 || b.y > br.y || b.y + height < tl.y) continue;
-      this.drawBlock(p, b, height, px);
-    }
-    // On top, so a block can't hide which cable carries the delay.
-    for (const cable of cablesOf(p)) {
-      if (cable.loopDelay) this.tag(curveAt(cableCurve(...cableEnds(p, cable)), 0.5), '1 smp delay', c.accent);
+      if (b.x > br.x + 200 || b.x < tl.x - 200 || b.y > br.y + 100 || b.y < tl.y - 120) continue;
+      const picked = this.selection?.kind === 'block' && this.selection.id === b.id;
+      drawExtras(ctx, p, b, c, thin, used, v.z >= 0.35);
+      drawSymbol(ctx, p, b, c, picked ? thin * 1.9 : thin, picked || this.alerts.has(b.id) ? c.accent : c.line);
+      const alert = this.alerts.get(b.id);
+      if (alert) this.tag({ x: b.x, y: bodyBox(b).y0 - 40 }, alert, c.accent);
     }
 
+    ctx.strokeStyle = c.accent;
+    ctx.lineWidth = 2 * px;
     if (g.kind === 'cable') {
-      const end = g.target ?? this.toWorld(g.to);
-      const curve = g.source.input === null ? cableCurve(g.source, end) : cableCurve(end, g.source);
-      ctx.strokeStyle = c.accent;
-      ctx.lineWidth = 2 * px;
-      this.stroke(curve);
-      this.ring(g.source, 10 * px);
+      const end = g.target?.tail ?? this.toWorld(g.to);
+      const from = g.source.tail;
+      const mid = (from.x + end.x) / 2;
+      stroke([g.source.tip, from, { x: mid, y: from.y }, { x: mid, y: end.y }, end, ...(g.target ? [g.target.tip] : [])]);
+      this.ring(from, 10 * px);
       if (g.target) {
-        this.ring(g.target, 14 * px);
+        this.ring(g.target.tail, 14 * px);
         // Shown above the finger, which hides the port itself.
         const b = p.blocks[g.target.block]!;
         const swap = g.target.input !== null && cableInto(p, b.id, g.target.input) ? ' (replaces)' : '';
-        const at = this.toWorld({ x: g.to.x, y: g.to.y - 64 });
-        this.tag(at, `${blockName(b)} ${g.target.input ?? 'out'}${swap}`, c.accent);
+        this.tag(this.toWorld({ x: g.to.x, y: g.to.y - 64 }), `${blockName(b)} ${g.target.input ?? 'out'}${swap}`, c.accent);
       }
     }
     if (this.armed) {
-      const b = p.blocks[this.armed.block]!;
-      const port = portsOf(b).find((q) => q.input === this.armed!.input)!;
-      ctx.strokeStyle = c.accent;
-      ctx.lineWidth = 2 * px;
-      this.ring(port, 14 * px);
-      this.tag({ x: port.x, y: port.y - 30 * px }, this.armed.input === null ? 'tap an input' : 'tap an output', c.accent);
+      const { tail } = findPort(p.blocks[this.armed.block]!, this.armed.input);
+      this.ring(tail, 14 * px);
+      this.tag({ x: tail.x, y: tail.y - 30 * px }, this.armed.input === null ? 'tap an input' : 'tap an output', c.accent);
     }
-    if (g.kind === 'press' && g.hit.kind === 'port') {
-      ctx.strokeStyle = c.accent;
-      ctx.lineWidth = 2 * px;
-      this.ring(g.hit.port, 14 * px);
-    }
+    if (g.kind === 'press' && g.hit.kind === 'port') this.ring(g.hit.port.tail, 14 * px);
     if (this.ghost) {
       const at = this.toWorld(this.ghost.at);
-      ctx.strokeStyle = c.accent;
-      ctx.lineWidth = 1.5 * px;
-      ctx.strokeRect(at.x - WIDTH / 2, at.y - HEAD / 2, WIDTH, HEAD);
-      ctx.fillStyle = c.accent;
-      ctx.font = '600 12px ui-monospace, Menlo, monospace';
-      ctx.fillText(BLOCK_DEFS[this.ghost.type].title, at.x - WIDTH / 2 + 11, at.y);
+      const b = newBlock(0, this.ghost.type, snap(at.x), snap(at.y));
+      if (this.splice) b.flip = this.splice.left;
+      drawSymbol(ctx, p, b, c, thin, c.accent);
+    }
+    if (this.splice) {
+      const at = this.ghost?.at ?? (g.kind === 'move' ? this.pointers.get(g.id) : undefined);
+      if (at) this.tag(this.toWorld({ x: at.x, y: at.y - 70 }), 'place in series', c.accent);
     }
     this.drawMs = performance.now() - t0;
+  }
+
+  /** The one-sample delay a loop's closing cable carries, as a small box on its longest run. */
+  private drawLoopDelay(pts: Point[], width: number) {
+    const { ctx, colors: c } = this;
+    let at = pts[0]!;
+    let most = -1;
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const [a, b] = [pts[i]!, pts[i + 1]!];
+      const len = Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+      if (len > most) { most = len; at = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; }
+    }
+    ctx.fillStyle = c.bg;
+    ctx.lineWidth = width;
+    ctx.fillRect(at.x - 18, at.y - 14, 36, 28);
+    ctx.strokeRect(at.x - 18, at.y - 14, 36, 28);
+    ctx.fillStyle = c.accent;
+    ctx.textBaseline = 'middle';
+    math(ctx, [['z', 'italic'], ['\u22121', 'sup']], at.x, at.y + 2, 17);
   }
 
   private drawGrid(w: number, h: number) {
     const { ctx, view: v } = this;
     let step = GRID * v.z;
-    while (step < 22) step *= 4;
-    ctx.strokeStyle = this.colors.grid;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let x = ((v.x % step) + step) % step; x < w; x += step) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
-    for (let y = ((v.y % step) + step) % step; y < h; y += step) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
-    ctx.stroke();
-  }
-
-  private drawBlock(p: Patch, b: Block, height: number, px: number) {
-    const { ctx, colors: c } = this;
-    const picked = this.selection?.kind === 'block' && this.selection.id === b.id;
-    ctx.fillStyle = c.fill;
-    ctx.fillRect(b.x, b.y, WIDTH, height);
-    ctx.strokeStyle = c.line;
-    ctx.lineWidth = (picked ? 3 : 1) * px;
-    ctx.strokeRect(b.x, b.y, WIDTH, height);
-
-    const left = b.x + 11;
-    const right = b.x + WIDTH - 8;
-    const inner = right - left;
-    ctx.fillStyle = c.line;
-    ctx.font = '600 12px ui-monospace, Menlo, monospace';
-    const name = blockName(b);
-    ctx.fillText(name, left, b.y + HEAD / 2);
-
-    const legible = this.view.z >= 0.3;
-    if (legible) {
-      ctx.font = '11px ui-monospace, Menlo, monospace';
-      const pair = (label: string, value: string | undefined, y: number, loud = false) => {
-        ctx.fillStyle = loud ? c.accent : c.dim;
-        ctx.fillText(label, left, y, inner);
-        if (value === undefined) return;
-        const room = inner - ctx.measureText(label).width - 6; // long values are squeezed, never cut
-        ctx.fillStyle = c.line;
-        ctx.textAlign = 'right';
-        ctx.fillText(value, right, y, Math.max(20, room));
-        ctx.textAlign = 'left';
-      };
-      const inputs = BLOCK_DEFS[b.type].inputs;
-      inputs.forEach((n, i) => pair(n.label, inputValue(p, b, n.key), inputPort(b, i).y));
-      let y = b.y + bodyTop(b);
-      if (b.shape) {
-        ctx.strokeStyle = c.dim;
-        ctx.lineWidth = px;
-        ctx.strokeRect(left, y, inner, PLOT);
-        ctx.strokeStyle = c.line;
-        ctx.beginPath();
-        for (const [u, t] of b.shape.points) ctx.lineTo(left + u * inner, y + (1 - t) * PLOT);
-        ctx.stroke();
-        y += PLOT + 4;
-      }
-      for (const line of textLines(p, b)) {
-        pair(line.label, line.value, y + LINE / 2, line.loud);
-        y += LINE;
-      }
+    while (step < 18) step *= 2;
+    const size = Math.max(1, Math.min(2, v.z * 1.3));
+    ctx.fillStyle = this.colors.grid;
+    for (let x = ((v.x % step) + step) % step; x < w; x += step) {
+      for (let y = ((v.y % step) + step) % step; y < h; y += step) ctx.fillRect(x - size / 2, y - size / 2, size, size);
     }
-
-    const alert = this.alerts.get(b.id);
-    if (alert) {
-      ctx.strokeStyle = c.accent;
-      ctx.lineWidth = 4 * px;
-      ctx.strokeRect(b.x, b.y, WIDTH, height);
-      this.tag({ x: b.x + WIDTH / 2, y: b.y - 14 * px }, alert, c.accent);
-    }
-
-    // A filled port has a cable on it.
-    ctx.strokeStyle = c.line;
-    ctx.lineWidth = 1.25 * px;
-    for (const port of portsOf(b)) {
-      const used = port.input === null ? cablesOf(p).some((k) => k.from === b.id) : !!cableInto(p, b.id, port.input);
-      ctx.beginPath();
-      ctx.arc(port.x, port.y, 5, 0, Math.PI * 2);
-      ctx.fillStyle = used ? c.line : c.bg;
-      ctx.fill();
-      ctx.stroke();
-    }
-  }
-
-  private stroke([a, b, d, e]: [Point, Point, Point, Point]) {
-    this.ctx.beginPath();
-    this.ctx.moveTo(a.x, a.y);
-    this.ctx.bezierCurveTo(b.x, b.y, d.x, d.y, e.x, e.y);
-    this.ctx.stroke();
   }
 
   private ring(at: Point, r: number) {
@@ -568,7 +590,9 @@ export class PatchCanvas {
   private tag(at: Point, text: string, color: string) {
     const { ctx } = this;
     const px = 1 / this.view.z;
-    ctx.font = `${12 * px}px ui-monospace, Menlo, monospace`;
+    ctx.font = `${12 * px}px ${MONO}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
     const w = ctx.measureText(text).width + 12 * px;
     ctx.fillStyle = this.colors.bg;
     ctx.strokeStyle = color;

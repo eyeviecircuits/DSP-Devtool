@@ -14,8 +14,11 @@ export interface CurveShape {
 export interface Block {
   id: number;
   type: BlockType;
+  /** Centre of the symbol, on the grid. */
   x: number;
   y: number;
+  /** Drawn facing left. Never affects the sound. */
+  flip: boolean;
   /** Values for unconnected inputs, plus the block's other numbers. */
   numbers: Record<string, number>;
   switches: Record<string, string>;
@@ -75,13 +78,17 @@ export const BLOCK_ORDER: BlockType[] = [
 export function newBlock(id: number, type: BlockType, x: number, y: number): Block {
   const d = BLOCK_DEFS[type];
   const b: Block = {
-    id, type, x, y,
+    id, type, x, y, flip: false,
     numbers: Object.fromEntries([...d.inputs, ...d.numbers].map((p) => [p.key, p.start])),
     switches: Object.fromEntries(d.switches.map((p) => [p.key, p.start])),
   };
   if (type === 'curve') b.shape = { kind: 'points', points: [[0, 0], [1, 1]] };
   return b;
 }
+
+/** Blocks and cable segments sit on multiples of this. */
+export const GRID = 22;
+export const snap = (v: number) => Math.round(v / GRID) * GRID || 0;
 
 export const SAMPLE_RATE = 48000;
 export const DELAY_BUDGET = 512 * 1024;

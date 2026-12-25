@@ -21,8 +21,16 @@ except where "Answers" below settles something it left open.
 - Numbers: keypad, plus dragging a digit up and down to change that decimal place.
 - Limiter (preview only): -1 dBFS ceiling, signal untouched below it.
 - Until Stage 3, blocks without sound output 0 and say "no sound until Stage 3".
-- Blocks are compact: 160 wide, ports 44 apart, settings in short lines. Every value still
-  shows on the block; the panel spells the settings out.
+- Look: DSP textbook schematic. Symbols, right-angled cables, arrowheads, branch dots, and a small
+  z^-1 on a cable that carries a loop's delay. Math symbols in italic serif, everything else monospace.
+  Every value still shows beside its symbol.
+- A Flip button turns a block to face left. Drawing only.
+- Numbers and switches sit in a bottom bar, with the keypad above it.
+- Unconnected inputs are short arrows with a name and value.
+- Cables route themselves; dragging a segment places it by hand and the patch remembers.
+- Blocks snap to the grid. Colours follow the iPad's light or dark setting.
+- Live waveforms (Stage 3): blue, drawn over the black cable line.
+- Dropping a block on a cable puts it in series.
 - The WAV is remembered on the device and never stored in patch files.
 
 ## Defaults stated to the owner, no objection
@@ -42,12 +50,18 @@ except where "Answers" below settles something it left open.
 - A fault freezes the engine until Reset, which clears all state. Opening a file also clears it.
 - Changing a delay's maximum or storage keeps what it holds.
 
+- A block dropped on a cable turns to face the way the cable runs. A block already wired at its first
+  input or its output only moves.
+- File version 2: x and y are a symbol's centre, plus `flip` and an optional cable `route`. Version 1 is
+  upgraded on open, autosaved undo history included.
+
 ## Layout
 - `dsp/primitives.h` holds each primitive once, for preview and export. `dsp/engine.c` runs a compiled patch.
 - `src/model/compile.ts` turns a patch into the engine's program. Its layout must match `engine_node` in `dsp/engine.h`.
 - `public/worklet.js` is the audio thread. `src/audio/` is the page's side. `public/engine.wasm` is built, not committed.
 - `src/model/` has no DOM code: block definitions, patch edits, loop marking, file format, history, decimals.
-- `src/ui/` holds the canvas, gestures and inspector. `src/storage.ts` is IndexedDB autosave.
+- `src/ui/geometry.ts` places ports and text, `symbols.ts` draws the blocks, `routing.ts` finds cable paths,
+  `canvas.ts` handles gestures and `inspector.ts` is the bottom bar. `src/storage.ts` is IndexedDB autosave.
 - `scripts/build-sw.mjs` writes the offline service worker after each build.
 - All URLs are relative, so the site works from any subfolder.
 

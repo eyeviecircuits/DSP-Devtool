@@ -1,5 +1,5 @@
 import './style.css';
-import { BLOCK_DEFS, BLOCK_ORDER, DELAY_BUDGET, formatKB } from './model/blocks';
+import { BLOCK_DEFS, BLOCK_ORDER, DELAY_BUDGET, formatKB, newBlock } from './model/blocks';
 import { blockName, canAdd, emptyPatch, parsePatch, removeBlock, removeCable, serialize, totalDelayBytes } from './model/patch';
 import { Player } from './audio/player';
 import { describeWav, readWav } from './audio/wav';
@@ -9,6 +9,8 @@ import { Store } from './store';
 import { PatchCanvas } from './ui/canvas';
 import type { View } from './ui/canvas';
 import { Inspector, button, h } from './ui/inspector';
+import { bodyBox, portsOf } from './ui/geometry';
+import { drawSymbol, math } from './ui/symbols';
 
 declare const __BUILD__: string;
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -16,16 +18,12 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const store = new Store();
 const canvas = new PatchCanvas($<HTMLCanvasElement>('canvas'), store);
 const player = new Player(__BUILD__);
-const inspector = new Inspector($('panel'), store, () => canvas.select(null));
+const inspector = new Inspector($('panel'), $('keypad'), store, () => canvas.select(null));
 canvas.onSelect = (s) => inspector.show(s);
-canvas.clearArea = () => {
-  const panel = $('panel');
-  const side = !panel.hidden && panel.offsetWidth < innerWidth * 0.8;
-  return {
-    x0: $('palette').getBoundingClientRect().right, y0: $('toolbar').getBoundingClientRect().bottom,
-    x1: side ? panel.getBoundingClientRect().left : innerWidth, y1: innerHeight - 30,
-  };
-};
+canvas.clearArea = () => ({
+  x0: 0, y0: $('toolbar').getBoundingClientRect().bottom, x1: innerWidth,
+  y1: ($('panel').hidden ? $('palette') : $('panel')).getBoundingClientRect().top,
+});
 
 // --- Messages --------------------------------------------------------------
 
@@ -124,7 +122,7 @@ wavPicker.addEventListener('change', async () => {
 let shownFault = 0;
 player.onChange = () => {
   play.textContent = player.playing ? 'Pause' : 'Play';
-  play.classList.toggle('on', player.playing);
+  play.classList.toggle('playing', player.playing);
   $('limiter').hidden = !player.peak;
   if (player.peak) $('limiter').textContent = `LIMITING +${(20 * Math.log10(player.peak) + 1).toFixed(1)} dB`;
 
@@ -151,11 +149,11 @@ const paletteButtons = BLOCK_ORDER.map((type) => {
     if (!e.isPrimary || e.button !== 0) return;
     dragged = false;
     b.setPointerCapture(e.pointerId);
-    const edge = $('palette').getBoundingClientRect().right;
+    const edge = $('palette').getBoundingClientRect().top;
     const move = (m: PointerEvent) => {
       if (m.pointerId !== e.pointerId) return;
       if (Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) > 10) dragged = true;
-      canvas.setGhost(dragged && m.clientX > edge ? type : null, { x: m.clientX, y: m.clientY });
+      canvas.setGhost(dragged && m.clientY < edge ? type : null, { x: m.clientX, y: m.clientY });
     };
     const end = (u: PointerEvent) => {
       if (u.pointerId !== e.pointerId) return;
@@ -171,6 +169,35 @@ const paletteButtons = BLOCK_ORDER.map((type) => {
   $('palette').append(b);
   return [type, b] as const;
 });
+
+/** Each palette button shows its block's symbol. */
+function drawPalette() {
+  for (const [type, b] of paletteButtons) {
+    b.querySelector('canvas')?.remove();
+    const icon = document.createElement('canvas');
+    icon.width = 56 * devicePixelRatio;
+    icon.height = 36 * devicePixelRatio;
+    const ctx = icon.getContext('2d')!;
+    const sample = newBlock(0, type, 0, 0);
+    const k = bodyBox(sample);
+    const small = type === 'in' || type === 'out';
+    const scale = Math.min(0.72, 50 / (k.x1 - k.x0), 32 / (k.y1 - k.y0));
+    ctx.scale(devicePixelRatio, devicePixelRatio);
+    ctx.translate(28 - (k.x0 + k.x1) / 2 * scale, small ? 28 : 18);
+    ctx.scale(scale, scale);
+    // The icon is the bare symbol: no numbers, and nothing above it.
+    ctx.beginPath(); ctx.rect(-100, small ? -40 : k.y0 - 2, 200, small ? 80 : k.y1 - k.y0 + 4); ctx.clip();
+    const wired = { ...emptyPatch(), cables: { 1: { id: 1, from: 0, to: 0, input: type === 'delay' ? 'time' : 'b', loopDelay: false } } };
+    ctx.fillStyle = canvas.colors.line;
+    ctx.textBaseline = 'middle';
+    if (type === 'delay') math(ctx, [['z', 'italic'], ['\u2212M', 'sup']], 0, 3, 34);
+    else if (type === 'compare') math(ctx, [['a', 'italic'], [' > '], ['b', 'italic']], 11, 0, 30);
+    else drawSymbol(ctx, wired, sample, canvas.colors, 1.6);
+    b.prepend(icon);
+  }
+}
+canvas.onColors = drawPalette;
+drawPalette();
 
 // --- Keyboard, for the laptop ------------------------------------------------
 
@@ -280,7 +307,12 @@ function offlineSupport() {
 }
 
 // Read by the browser tests.
-Object.assign(window, { patcher: { store, canvas, player } });
+Object.assign(window, { patcher: {
+  store, canvas, player,
+  /** Screen position of an input by index, or of the output. */
+  port: (id: number, input: number | null) => canvas.toScreen(
+    (input === null ? portsOf(store.patch.blocks[id]!).at(-1)! : portsOf(store.patch.blocks[id]!)[input]!).tail),
+} });
 
 await start();
 offlineSupport();

@@ -1,5 +1,5 @@
 // The patch and every edit that can be made to it. Patches are never mutated.
-import { BLOCK_DEFS, BLOCK_ORDER, delayBytes, newBlock, numberProblem } from './blocks';
+import { BLOCK_DEFS, BLOCK_ORDER, delayBytes, newBlock, numberProblem, snap } from './blocks';
 import type { Block, BlockType } from './blocks';
 
 export interface Cable {
@@ -9,6 +9,8 @@ export interface Cable {
   input: string;
   /** True when this cable closed a loop and so carries a one-sample delay. */
   loopDelay: boolean;
+  /** Hand-placed path, see src/ui/routing.ts. Absent means the app routes it. */
+  route?: number[];
 }
 
 export interface Patch {
@@ -55,6 +57,14 @@ const withBlock = (p: Patch, b: Block): Patch => ({ ...p, blocks: { ...p.blocks,
 export const moveBlock = (p: Patch, id: number, x: number, y: number) =>
   withBlock(p, { ...p.blocks[id]!, x, y });
 
+export const flipBlock = (p: Patch, id: number) =>
+  withBlock(p, { ...p.blocks[id]!, flip: !p.blocks[id]!.flip });
+
+export function setRoute(p: Patch, id: number, route: number[] | null): Patch {
+  const { route: _old, ...cable } = p.cables[id]!;
+  return { ...p, cables: { ...p.cables, [id]: route ? { ...cable, route } : cable } };
+}
+
 export const setNumber = (p: Patch, id: number, key: string, value: number) => {
   const b = p.blocks[id]!;
   return withBlock(p, { ...b, numbers: { ...b.numbers, [key]: value } });
@@ -96,6 +106,24 @@ export function connect(p: Patch, from: number, to: number, input: string): Patc
   return { ...base, cables: { ...base.cables, [cable.id]: cable } };
 }
 
+/** The input a block uses when it is placed in series with a cable, if it is free to be. */
+export function seriesInput(p: Patch, b: Block): string | null {
+  const d = BLOCK_DEFS[b.type];
+  const input = d.inputs[0]?.key;
+  if (!input || !d.hasOutput) return null;
+  return cablesOf(p).some((c) => c.from === b.id || (c.to === b.id && c.input === input)) ? null : input;
+}
+
+/** Splice a block into a cable. If the cable carried a loop's delay, its second half still does. */
+export function insertInto(p: Patch, id: number, cable: number): Patch {
+  const c = p.cables[cable]!;
+  const input = seriesInput(p, p.blocks[id]!);
+  if (!input) return p;
+  const first: Cable = { id: nextId(p.cables), from: c.from, to: id, input, loopDelay: false };
+  const second: Cable = { id: c.id, from: id, to: c.to, input: c.input, loopDelay: c.loopDelay };
+  return clearStaleMarks({ ...p, cables: { ...p.cables, [first.id]: first, [second.id]: second } });
+}
+
 // --- Loops ---------------------------------------------------------------
 
 /** A Delay's signal only affects later samples; every other input affects this one. */
@@ -133,7 +161,11 @@ export function hasUnmarkedLoop(p: Patch): boolean {
 // --- File format ---------------------------------------------------------
 
 export const FORMAT = 'dsp-patcher';
-export const VERSION = 1;
+export const VERSION = 2;
+
+/** Version 1 stored the top left corner of a 160 wide box, and had no flip. */
+export const upgradeBlock = <B extends { x: number; y: number }>(b: B): B & { flip: boolean } =>
+  ({ ...b, x: snap(b.x + 80), y: snap(b.y + 50), flip: false });
 
 export const toFile = (p: Patch) => ({
   format: FORMAT, version: VERSION, name: p.name,
@@ -156,13 +188,13 @@ export function parsePatch(text: string): Patch {
 export function fromFile(raw: unknown): Patch {
   if (!isObj(raw) || raw.format !== FORMAT) return fail('This file is not a DSP patcher patch.');
   if (!isNum(raw.version) || raw.version > VERSION) return fail(`Patch version ${String(raw.version)} is newer than this app reads (${VERSION}).`);
-  if (raw.version !== 1) return fail(`Unknown patch version ${raw.version}.`);
+  if (raw.version !== 1 && raw.version !== 2) return fail(`Unknown patch version ${raw.version}.`);
   if (typeof raw.name !== 'string' || !Array.isArray(raw.blocks) || !Array.isArray(raw.cables)) return fail('The patch is incomplete.');
 
   const p = emptyPatch();
   p.name = raw.name;
   for (const b of raw.blocks as unknown[]) {
-    const block = readBlock(b);
+    const block = readBlock(b, raw.version === 1);
     if (p.blocks[block.id]) fail(`Two blocks share the number ${block.id}.`);
     p.blocks[block.id] = block;
   }
@@ -175,6 +207,10 @@ export function fromFile(raw: unknown): Patch {
     if (!from || !BLOCK_DEFS[from.type].hasOutput || !to || !BLOCK_DEFS[to.type].inputs.some((i) => i.key === c.input)) return fail(`Cable ${c.id} goes to something that isn't there.`);
     if (p.cables[c.id] || cableInto(p, c.to, c.input)) return fail(`Cable ${c.id} is a duplicate.`);
     p.cables[c.id] = { id: c.id, from: c.from, to: c.to, input: c.input, loopDelay: c.loopDelay };
+    if (c.route !== undefined) {
+      if (!Array.isArray(c.route) || c.route.length > 64 || !c.route.every(isNum)) return fail(`Cable ${c.id} has a damaged route.`);
+      p.cables[c.id]!.route = c.route as number[];
+    }
   }
   if (hasUnmarkedLoop(p)) fail('The patch has a loop with no marked cable.');
 
@@ -188,10 +224,13 @@ function readList(v: unknown, len: number, ok: (v: number) => boolean, what: str
   return v as number[];
 }
 
-function readBlock(raw: unknown): Block {
+function readBlock(raw: unknown, old: boolean): Block {
   if (!isObj(raw) || !isId(raw.id) || !isNum(raw.x) || !isNum(raw.y) || !isObj(raw.numbers) || !isObj(raw.switches)) return fail('A block is damaged.');
   if (!BLOCK_ORDER.includes(raw.type as BlockType)) return fail(`Unknown block type "${String(raw.type)}".`);
-  const b = newBlock(raw.id, raw.type as BlockType, raw.x, raw.y);
+  let b = newBlock(raw.id, raw.type as BlockType, raw.x, raw.y);
+  if (old) b = upgradeBlock(b);
+  else if (typeof raw.flip !== 'boolean') return fail('A block is damaged.');
+  else b.flip = raw.flip;
   const d = BLOCK_DEFS[b.type];
   for (const { key } of [...d.inputs, ...d.numbers]) {
     const v = raw.numbers[key];
