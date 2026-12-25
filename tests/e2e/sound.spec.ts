@@ -110,6 +110,31 @@ test('runaway feedback mutes, names the block, and resets', async ({ page }) => 
   await hear(page, 0.5 / 1.5);
 });
 
+test('pots move the sound, and the cables show it', async ({ page }) => {
+  await load(page, 'half.wav', steady(0.5));
+  await setPatch(page, [['In'], ['Multiply'], ['Out'], ['Pot'], ['Noise']], [[1, 2, 'a'], [4, 2, 'b'], [2, 3, 'signal']]);
+  await press(page, 'Play');
+  await hear(page, 0);
+  await page.evaluate(() => { const { store, canvas } = (window as any).patcher; canvas.select({ kind: 'block', id: 4 }); void store; });
+  const s = (await page.locator('.slider').boundingBox())!;
+  await page.touchscreen.tap(s.x + s.width - 0.5, s.y + 20);
+  const pot = await page.evaluate(() => (window as any).patcher.store.patch.pots[0]);
+  expect(pot).toBeGreaterThan(0.98);
+  await hear(page, 0.5 * pot);
+  const latest = (id: number) => page.evaluate((i) => {
+    const { player } = (window as any).patcher;
+    const rows = player.scope.get(i);
+    const at = (player.scopeHead + 2047) % 2048;
+    return [rows[at * 2], rows[at * 2 + 1]];
+  }, id);
+  const input = (await latest(1))[0];
+  expect(input).toBeCloseTo(0.5, 4);
+  await expect.poll(async () => (await latest(2))[0]).toBeCloseTo(input * pot, 6);
+  const [low, high] = await latest(5);
+  expect(low).toBeLessThan(-0.5);
+  expect(high).toBeGreaterThan(0.5);
+});
+
 test('sound works with the server gone', async ({ page, context }) => {
   // A real server that really stops, since WebKit's simulated offline mode fails by itself.
   const types: Record<string, string> = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', png: 'image/png' };

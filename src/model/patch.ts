@@ -1,6 +1,7 @@
 // The patch and every edit that can be made to it. Patches are never mutated.
 import { BLOCK_DEFS, BLOCK_ORDER, delayBytes, newBlock, numberProblem, snap } from './blocks';
-import type { Block, BlockType } from './blocks';
+import type { Block, BlockType, CurveShape } from './blocks';
+import { parseFormula } from './curve';
 
 export interface Cable {
   id: number;
@@ -74,6 +75,8 @@ export const setSwitch = (p: Patch, id: number, key: string, value: string) => {
   const b = p.blocks[id]!;
   return withBlock(p, { ...b, switches: { ...b.switches, [key]: value } });
 };
+
+export const setShape = (p: Patch, id: number, shape: CurveShape) => withBlock(p, { ...p.blocks[id]!, shape });
 
 export const setPot = (p: Patch, i: number, v: number): Patch =>
   ({ ...p, pots: p.pots.map((o, k) => (k === i ? v : o)) });
@@ -161,7 +164,7 @@ export function hasUnmarkedLoop(p: Patch): boolean {
 // --- File format ---------------------------------------------------------
 
 export const FORMAT = 'dsp-patcher';
-export const VERSION = 2;
+export const VERSION = 3; // 3 added drawn and formula curves
 
 /** Version 1 stored the top left corner of a 160 wide box, and had no flip. */
 export const upgradeBlock = <B extends { x: number; y: number }>(b: B): B & { flip: boolean } =>
@@ -188,7 +191,7 @@ export function parsePatch(text: string): Patch {
 export function fromFile(raw: unknown): Patch {
   if (!isObj(raw) || raw.format !== FORMAT) return fail('This file is not a DSP patcher patch.');
   if (!isNum(raw.version) || raw.version > VERSION) return fail(`Patch version ${String(raw.version)} is newer than this app reads (${VERSION}).`);
-  if (raw.version !== 1 && raw.version !== 2) return fail(`Unknown patch version ${raw.version}.`);
+  if (![1, 2, 3].includes(raw.version)) return fail(`Unknown patch version ${raw.version}.`);
   if (typeof raw.name !== 'string' || !Array.isArray(raw.blocks) || !Array.isArray(raw.cables)) return fail('The patch is incomplete.');
 
   const p = emptyPatch();
@@ -242,15 +245,25 @@ function readBlock(raw: unknown, old: boolean): Block {
     if (typeof v !== 'string' || !options.includes(v)) return fail(`${blockName(b)} has no valid ${key}.`);
     b.switches[key] = v;
   }
+  if (b.type === 'curve') b.shape = readShape(raw.shape) ?? fail(`${blockName(b)} has a damaged shape.`);
   for (const [key, v] of Object.entries(b.numbers)) {
     const why = numberProblem(b, key, v);
     if (why) fail(`${blockName(b)} ${key}: ${why}.`);
   }
-  if (b.type === 'curve') {
-    const sh = raw.shape;
-    if (!isObj(sh) || sh.kind !== 'points' || !Array.isArray(sh.points) || sh.points.length < 2
-      || !sh.points.every((q) => Array.isArray(q) && q.length === 2 && q.every(isNum))) return fail(`${blockName(b)} has a damaged shape.`);
-    b.shape = { kind: 'points', points: sh.points as [number, number][] };
-  }
   return b;
+}
+
+function readShape(raw: unknown): CurveShape | null {
+  if (!isObj(raw)) return null;
+  const pair = (q: unknown): q is [number, number] => Array.isArray(q) && q.length === 2 && q.every(isNum);
+  if (raw.kind === 'points' && Array.isArray(raw.points) && raw.points.length >= 2 && raw.points.every(pair)) {
+    const points = raw.points as [number, number][];
+    const rising = points.every((q, i) => !i || q[0] > points[i - 1]![0]);
+    return rising && points[0]![0] === 0 && points.at(-1)![0] === 1 ? { kind: 'points', points } : null;
+  }
+  if (raw.kind === 'drawn' && Array.isArray(raw.values) && raw.values.length >= 2 && raw.values.every(isNum)) return { kind: 'drawn', values: raw.values };
+  if (raw.kind === 'formula' && typeof raw.text === 'string') {
+    try { parseFormula(raw.text); return { kind: 'formula', text: raw.text }; } catch { return null; }
+  }
+  return null;
 }

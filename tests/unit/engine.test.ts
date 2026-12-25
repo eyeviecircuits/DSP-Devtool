@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { beforeAll, describe, expect, test } from 'vitest';
 import { BLOCK_DEFS } from '../../src/model/blocks';
-import type { BlockType } from '../../src/model/blocks';
-import { addBlock, blocksOf, cableInto, cablesOf, connect, emptyPatch, insertInto, removeBlock, removeCable, setNumber, setSwitch } from '../../src/model/patch';
+import type { BlockType, CurveShape } from '../../src/model/blocks';
+import { compilePatch } from '../../src/model/compile';
+import { addBlock, blocksOf, cableInto, cablesOf, connect, emptyPatch, insertInto, removeBlock, removeCable, setNumber, setPot, setShape, setSwitch, setToggle } from '../../src/model/patch';
 import type { Patch } from '../../src/model/patch';
 import { mixToMono, wavHeader } from '../../src/audio/wav';
 import { Reference, buildC, native, wasm } from './engines';
@@ -17,7 +18,7 @@ let render = '';
 beforeAll(() => { render = buildC('render', ['tests/native/render.c', 'dsp/engine.c']); }, 60000);
 
 test('C primitives', () => {
-  expect(execFileSync(buildC('prims', ['tests/native/primitives_test.c'], ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'])).toString()).toBe('primitives ok\n');
+  expect(execFileSync(buildC('prims', ['tests/native/primitives_test.c'], ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'])).toString()).toMatch(/primitives ok\n$/);
 }, 60000);
 
 describe('graph', () => {
@@ -39,8 +40,51 @@ describe('graph', () => {
     p = setNumber(p, 3, 'b', 0.5);
     expect(peaks(run(p, impulse(4, 1)).out)).toEqual([[1, 1], [2, 0.5], [3, 0.25]]);
   });
-  test('blocks without sound yet output 0', () => {
-    expect(run(wire(build('noise', 'add', 'out'), [1, 2, 'a'], [2, 3, 'signal']), impulse(200)).out).toEqual(new Float32Array(200));
+  test('a new block does nothing audible of its own', () => {
+    const x = Float32Array.from({ length: 300 }, (_, i) => Math.sin(i) * 1.5);
+    for (const t of ['add', 'multiply', 'curve', 'smooth'] as const) {
+      const y = run(wire(build('in', t, 'out'), [1, 2, t === 'add' || t === 'multiply' ? 'a' : 'signal'], [2, 3, 'signal']), x).out;
+      // A Curve goes through its table, which rounds. -120 dB is far below hearing.
+      y.forEach((v, i) => expect(Math.abs(v - x[i]!), t).toBeLessThan(t === 'curve' ? 1e-6 : 1e-30));
+    }
+    for (const t of ['ramp', 'compare', 'hold', 'pot', 'toggle'] as const) expect(run(wire(build(t, 'out'), [1, 2, 'signal']), x).out).toEqual(new Float32Array(300));
+  });
+  test('pots and toggles reach the sound', () => {
+    let p = wire(build('pot', 'toggle', 'add', 'out'), [1, 3, 'a'], [2, 3, 'b'], [3, 4, 'signal']);
+    p = setToggle(setPot(p, 0, 0.25), 0, -1);
+    expect(run(p, new Float32Array(3)).out).toEqual(new Float32Array([-0.75, -0.75, -0.75]));
+  });
+  test('Ramp into a sine formula is a sine', () => {
+    let p = wire(build('ramp', 'curve', 'out'), [1, 2, 'signal'], [2, 3, 'signal']);
+    p = setNumber(setNumber(setNumber(p, 1, 'rate', 480), 2, 'xmin', 0), 2, 'size', 4096);
+    p = setShape(p, 2, { kind: 'formula', text: 'sin(2*pi*x)' });
+    run(p, new Float32Array(1000)).out.forEach((v, i) => expect(Math.abs(v - Math.sin(2 * Math.PI * i / 100))).toBeLessThan(2e-6));
+  });
+  test('editing one curve keeps every other block running', () => {
+    let p = wire(build('ramp', 'curve', 'out'), [1, 2, 'signal'], [2, 3, 'signal']);
+    p = setNumber(p, 1, 'rate', 48);
+    const w = wasm();
+    w.load(p);
+    const a = w.run(new Float32Array(128)).out;
+    w.load(setShape(p, 2, { kind: 'points', points: [[0, 0], [0.5, 0], [1, 1]] }));
+    const b = w.run(new Float32Array(128)).out;
+    expect(a[127]).toBeCloseTo(0.127, 5);
+    expect(b[0]).toBeCloseTo(-1 + 2 * 0.128, 5); // phase 0.128 is 0.564 across the range, 0.128 up the second half
+  });
+  test('too many curve points for the preview is reported, and the rest plays', () => {
+    let p = wire(build('in', 'out', 'curve', 'curve'), [1, 2, 'signal']);
+    p = setNumber(setNumber(p, 3, 'size', 1048000), 4, 'size', 2 ** 31 - 1);
+    expect(compilePatch(p).noMemory).toEqual([4]);
+    expect(run(p, impulse(4)).out[0]).toBe(1);
+  });
+  test('waveform rows hold the lowest and highest output of every block', () => {
+    const p = setNumber(wire(build('in', 'multiply', 'out'), [1, 2, 'a'], [2, 3, 'signal']), 2, 'b', -2);
+    const w = wasm();
+    w.load(p);
+    w.run(Float32Array.from({ length: 96 }, (_, i) => i / 100));
+    expect(w.c.engine_scope_rows()).toBe(2);
+    const rows = new Float32Array(w.c.memory.buffer, w.c.engine_scope(), 12);
+    expect([...rows].map((v) => Math.round(v * 100) / 100 || 0)).toEqual([0, 0.47, -0.94, 0, -0.94, 0, 0.48, 0.95, -1.9, -0.96, -1.9, -0.96]);
   });
   test('rewiring keeps the state of the other blocks', () => {
     let p = wire(build('in', 'delay', 'out', 'add'), [1, 2, 'signal'], [2, 3, 'signal']);
@@ -106,7 +150,7 @@ test('random patches with live edits: native, WebAssembly and the reference agre
     const all = blocksOf(p);
     const b = pick(all);
     const op = rnd();
-    if (op < 0.12) return addBlock(p, pick(['in', 'delay', 'delay', 'add', 'multiply', 'noise'] as const), 0, 0).patch;
+    if (op < 0.12) return addBlock(p, pick(['in', 'delay', 'delay', 'add', 'multiply', 'noise', 'curve', 'curve', 'smooth', 'smooth', 'ramp', 'compare', 'hold', 'pot', 'toggle'] as const), 0, 0).patch;
     if (op < 0.16 && all.length > 6) return b.type === 'out' ? p : removeBlock(p, b.id);
     if (op < 0.22 && cablesOf(p).length) return removeCable(p, pick(cablesOf(p)).id);
     if (op < 0.6) {
@@ -120,6 +164,22 @@ test('random patches with live edits: native, WebAssembly and the reference agre
       if (what < 0.6) { const s = pick(BLOCK_DEFS.delay.switches); return setSwitch(p, b.id, s.key, pick(s.options)); }
       return setNumber(p, b.id, 'time', rnd() * 320 - 10);
     }
+    if (b.type === 'pot' && rnd() < 0.5) return setPot(p, Number(b.switches.index) - 1, rnd());
+    if (b.type === 'toggle' && rnd() < 0.5) return setToggle(p, Number(b.switches.index) - 1, pick([-1, 0, 1]));
+    if (b.type === 'noise') return setNumber(p, b.id, 'seed', Math.floor(rnd() * 2 ** 32));
+    if (b.type === 'curve' && rnd() < 0.7) {
+      if (rnd() < 0.3) return setNumber(p, b.id, 'size', 2 + Math.floor(rnd() * 400));
+      if (rnd() < 0.3) return setNumber(p, b.id, pick(['ymin', 'ymax']), rnd() * 3 - 1.5);
+      if (rnd() < 0.3) return setNumber(setNumber(p, b.id, 'xmin', -rnd() * 2), b.id, 'xmax', rnd() * 2 + 0.01);
+      return setShape(p, b.id, pick<CurveShape>([
+        { kind: 'formula', text: pick(['sin(2*pi*x)', 'tanh(3*x)', 'abs(x)-0.5', 'x^3']) },
+        { kind: 'drawn', values: Array.from({ length: 20 }, rnd) },
+        { kind: 'points', points: [[0, rnd()], [0.2, rnd()], [0.7, rnd()], [1, rnd()]] },
+      ]));
+    }
+    if (b.type === 'ramp' && rnd() < 0.6) return setNumber(p, b.id, 'rate', (rnd() - 0.5) * pick([1, 100, 1e5]));
+    if (b.type === 'smooth' && rnd() < 0.5) return setNumber(p, b.id, 'amount', rnd() * pick([1.9, 30, 3000]));
+    if (BLOCK_DEFS[b.type].switches.length && rnd() < 0.3) { const w = pick(BLOCK_DEFS[b.type].switches); return setSwitch(p, b.id, w.key, pick(w.options)); }
     const input = pick(BLOCK_DEFS[b.type].inputs);
     return input ? setNumber(p, b.id, input.key, (rnd() - 0.5) * (rnd() < 0.05 ? 1e6 : 2.4)) : p;
   };

@@ -202,36 +202,48 @@ export function moveSegment(p: Patch, c: Cable, turns: number[], segment: number
 }
 
 /** Where cables from one output part ways. */
-export function branchDots(p: Patch, routes: Map<number, Route>): Point[] {
-  const bySource = new Map<number, Point[][]>();
-  for (const c of cablesOf(p)) {
-    const r = routes.get(c.id);
-    if (r) bySource.set(c.from, [...(bySource.get(c.from) ?? []), r.points]);
-  }
-  const dots = new Map<string, Point>();
-  for (const paths of bySource.values()) {
-    for (let i = 0; i < paths.length; i++) for (let j = i + 1; j < paths.length; j++) {
-      const at = partingPoint(paths[i]!, paths[j]!);
-      if (at) dots.set(`${at.x},${at.y}`, at);
-    }
-  }
-  return [...dots.values()];
+export interface Branches {
+  dots: Point[];
+  /** How far along each cable runs together with an earlier one, so a shared stretch is drawn once. */
+  together: Map<number, number>;
 }
 
-function partingPoint(a: Point[], b: Point[]): Point | null {
+export function findBranches(p: Patch, routes: Map<number, Route>): Branches {
+  const earlier = new Map<number, Point[][]>();
+  const dots = new Map<string, Point>();
+  const together = new Map<number, number>();
+  for (const c of cablesOf(p)) {
+    const path = routes.get(c.id)?.points;
+    if (!path) continue;
+    const others = earlier.get(c.from) ?? [];
+    earlier.set(c.from, [...others, path]);
+    let most = 0;
+    for (const o of others) {
+      const { at, length, parted } = sharedStart(o, path);
+      if (parted) dots.set(`${at.x},${at.y}`, at);
+      most = Math.max(most, length);
+    }
+    together.set(c.id, most);
+  }
+  return { dots: [...dots.values()], together };
+}
+
+function sharedStart(a: Point[], b: Point[]): { at: Point; length: number; parted: boolean } {
   let at = a[0]!;
+  let length = 0;
   let i = 1;
   let j = 1;
   while (i < a.length && j < b.length) {
     const p = a[i]!;
     const q = b[j]!;
     const way = (t: Point) => [Math.sign(t.x - at.x), Math.sign(t.y - at.y)].join();
-    if (way(p) !== way(q)) return at;
+    if (way(p) !== way(q)) return { at, length, parted: true };
     const dp = Math.abs(p.x - at.x) + Math.abs(p.y - at.y);
     const dq = Math.abs(q.x - at.x) + Math.abs(q.y - at.y);
     at = dp <= dq ? p : q;
+    length += Math.min(dp, dq);
     if (dp <= dq) i++;
     if (dq <= dp) j++;
   }
-  return null;
+  return { at, length, parted: false };
 }

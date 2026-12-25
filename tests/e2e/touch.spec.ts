@@ -95,6 +95,7 @@ test('move, pick up a cable, replace a cable, tap-tap connect, delete', async ({
   const moved = await patch(page);
   expect(moved.blocks[2].x - before.blocks[2].x).toBe(44);
   expect(moved.blocks[2].y - before.blocks[2].y).toBe(44);
+  await place(page, { 1: [2, 2], 2: [14, 6], 3: [2, 12] });
   const cables = async () => Object.values<any>((await patch(page)).cables).map((c) => `${c.from}>${c.input}`);
   await finger.drag(await port(page, 1, null), await port(page, 2, 0));
   expect(await cables()).toEqual(['1>a']);
@@ -243,11 +244,55 @@ test('pots, toggles and switches', async ({ page }) => {
   expect((await patch(page)).blocks[1].switches.index).toBe('3');
 });
 
+test('the curve editor: draw, points, formula', async ({ page }) => {
+  await add(page, 'Curve');
+  const at = await middle(page, 1);
+  await page.touchscreen.tap(at.x, at.y);
+  await page.getByRole('button', { name: 'Edit shape' }).tap();
+  const shape = async () => (await patch(page)).blocks[1].shape;
+  const plot = (await page.locator('#curve canvas').boundingBox())!;
+  const on = (u: number, v: number) => ({ x: plot.x + 14 + u * (plot.width - 28), y: plot.y + 14 + (1 - v) * (plot.height - 28) });
+  const undo = () => page.getByRole('button', { name: 'Undo' }).tap();
+
+  await finger.drag(on(0.5, 0.9), on(0.6, 0.8)); // adds a point and drags it
+  expect((await shape()).points).toHaveLength(3);
+  expect((await shape()).points[1][0]).toBeCloseTo(0.6, 2);
+  expect((await shape()).points[1][1]).toBeCloseTo(0.8, 2);
+  await finger.drag(on(1, 1), on(0.5, 0.2)); // an end only moves up and down
+  expect((await shape()).points[2][0]).toBe(1);
+  expect((await shape()).points[2][1]).toBeCloseTo(0.2, 2);
+  await undo();
+  const p = on(0.6, 0.8);
+  await page.touchscreen.tap(p.x, p.y);
+  await page.getByRole('button', { name: 'Delete point' }).tap();
+  expect((await shape()).points).toEqual([[0, 0], [1, 1]]);
+
+  await page.getByRole('button', { name: 'Draw' }).tap();
+  await finger.drag(on(0.25, 0.75), on(0.75, 0.75), 10);
+  const { values } = await shape();
+  expect(values).toHaveLength(1024);
+  expect([0, 0.2, 0.3, 0.7, 0.8, 1].map((u) => Math.round(values[Math.round(u * 1023)] * 100) / 100)).toEqual([0, 0.2, 0.75, 0.75, 0.8, 1]);
+  await undo();
+  expect((await shape()).kind).toBe('points'); // the stroke was one step
+
+  await page.getByRole('button', { name: 'Formula' }).tap();
+  await page.getByLabel('Formula').fill('sin(2*pi*x');
+  await expect(page.locator('#curve')).toContainText('expected )');
+  await page.getByLabel('Formula').fill('sin(2*pi*x)');
+  await page.getByLabel('Formula').press('Enter');
+  expect(await shape()).toEqual({ kind: 'formula', text: 'sin(2*pi*x)' });
+  await undo();
+  expect((await shape()).kind).toBe('points');
+  await page.getByRole('button', { name: 'Done' }).tap();
+  await expect(page.locator('#curve')).toBeHidden();
+});
+
 test('every control is at least 44 pt', async ({ page }) => {
   for (const type of ['Delay', 'Pot', 'Curve']) {
     await add(page, type);
     await page.evaluate(() => { const c = (window as any).patcher; const ids = Object.keys(c.store.patch.blocks); c.canvas.select({ kind: 'block', id: Number(ids.at(-1)) }); });
     await page.locator('.number').first().tap();
+    if (type === 'Curve') await page.getByRole('button', { name: 'Edit shape' }).tap();
     const small = await page.evaluate(() => [...document.querySelectorAll('button, .column, .slider, #name')]
       .map((e) => ({ t: e.textContent, r: e.getBoundingClientRect() }))
       .filter(({ r }) => r.width && (r.width < 43.99 || r.height < 43.99)).map(({ t, r }) => `${t} ${r.width}x${r.height}`));
@@ -264,7 +309,7 @@ test('autosave survives closing, with undo history; files round-trip', async ({ 
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Save' }).tap();
   const file = await (await download).path();
-  expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ format: 'dsp-patcher', version: 2 });
+  expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ format: 'dsp-patcher', version: 3 });
   await page.close();
 
   const again = await context.newPage();

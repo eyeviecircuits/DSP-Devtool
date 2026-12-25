@@ -3,7 +3,18 @@ import { SAMPLE_RATE } from '../model/blocks';
 import { compilePatch } from '../model/compile';
 import type { Patch } from '../model/patch';
 
+/** Rows of waveform history kept per block: 1 ms each. */
+export const SCOPE_ROWS = 2048;
+
 export class Player {
+  /** Lowest and highest output per row, by block number. */
+  scope = new Map<number, Float32Array>();
+  /** Where the next row goes, the same for every block. */
+  scopeHead = 0;
+  onScope: () => void = () => {};
+  private programs = new Map<number, number[]>(); // serial to block numbers
+  private serial = 0;
+  private tooBig: number[] = [];
   playing = false;
   /** Block that produced NaN or infinity; 0 if none. */
   fault = 0;
@@ -59,10 +70,11 @@ export class Player {
       ctx.audioWorklet.addModule(`./worklet.js?v=${this.version}`),
     ]);
     const node = new AudioWorkletNode(ctx, 'patch-player', { numberOfInputs: 0, outputChannelCount: [1], processorOptions: { wasm } });
-    node.port.onmessage = ({ data }: MessageEvent<{ fault?: number; peak?: number; noMemory?: number[] }>) => {
+    node.port.onmessage = ({ data }: MessageEvent<{ fault?: number; peak?: number; noMemory?: number[]; scope?: Float32Array; serial?: number }>) => {
+      if (data.scope) { this.addScope(data.scope, data.serial!); return; }
       if (data.fault !== undefined) this.fault = data.fault;
       if (data.peak !== undefined) this.peak = this.playing ? data.peak : 0;
-      if (data.noMemory) this.noMemory = data.noMemory;
+      if (data.noMemory) this.noMemory = [...data.noMemory, ...this.tooBig];
       this.onChange();
     };
     node.onprocessorerror = () => { this.playing = false; this.onChange(); };
@@ -99,11 +111,43 @@ export class Player {
 
   private sendPatch() {
     if (!this.node || !this.patch) return;
-    const program = compilePatch(this.patch);
+    const { nodes, tables, ids, noMemory } = compilePatch(this.patch);
     // Moving a block changes nothing here.
-    const key = new Uint32Array(program).join();
+    const key = `${new Uint32Array(nodes).join()} ${tableKey(this.patch)}`;
     if (key === this.sent) return;
     this.sent = key;
-    this.node.port.postMessage({ program }, [program]);
+    this.tooBig = noMemory;
+    this.programs.set(++this.serial, ids);
+    this.node.port.postMessage({ program: nodes, tables, serial: this.serial }, [nodes, tables.buffer]);
   }
+
+  private addScope(rows: Float32Array, serial: number) {
+    const ids = this.programs.get(serial);
+    if (!ids) return;
+    for (const old of this.programs.keys()) if (old < serial) this.programs.delete(old);
+    for (const id of this.scope.keys()) if (!ids.includes(id)) this.scope.delete(id);
+    const count = rows.length / 2 / ids.length;
+    ids.forEach((id, n) => {
+      let ring = this.scope.get(id);
+      if (!ring) this.scope.set(id, ring = new Float32Array(SCOPE_ROWS * 2));
+      for (let r = 0; r < count; r++) {
+        const to = ((this.scopeHead + r) % SCOPE_ROWS) * 2;
+        const from = (r * ids.length + n) * 2;
+        ring[to] = rows[from]!;
+        ring[to + 1] = rows[from + 1]!;
+      }
+    });
+    this.scopeHead = (this.scopeHead + count) % SCOPE_ROWS;
+    this.onScope();
+  }
+}
+
+const shapeIds = new WeakMap<object, number>();
+let shapeCount = 0;
+/** Changes whenever any curve's table would. Shapes are never edited in place, so identity is enough. */
+function tableKey(p: Patch): string {
+  return Object.values(p.blocks).filter((b) => b.shape).map((b) => {
+    if (!shapeIds.has(b.shape!)) shapeIds.set(b.shape!, ++shapeCount);
+    return `${shapeIds.get(b.shape!)} ${b.numbers.ymin} ${b.numbers.ymax} ${b.switches.join}`;
+  }).join();
 }

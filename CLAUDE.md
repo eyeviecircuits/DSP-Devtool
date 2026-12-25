@@ -7,7 +7,7 @@ except where "Answers" below settles something it left open.
 - Make no taste decisions. If the spec and the answers don't cover one, ask.
 - Never loosen a test to make it pass.
 
-**Current stage: 2 (WAV loop, In, Out, Delay, Add, Multiply, feedback, limiter).**
+**Current stage: 3 (every block has sound, Curve editor, live waveforms).**
 
 ## Answers (settled by the owner)
 - New Delay: time 1, samples, no interpolation, float32, maximum 48,000 samples (187.5 KB).
@@ -20,7 +20,11 @@ except where "Answers" below settles something it left open.
   close a loop gets the mark.
 - Numbers: keypad, plus dragging a digit up and down to change that decimal place.
 - Limiter (preview only): -1 dBFS ceiling, signal untouched below it.
-- Until Stage 3, blocks without sound output 0 and say "no sound until Stage 3".
+- Curve formulas give their true value. The y range only sets what the graph shows; for drawn and
+  point shapes it is the edges of the drawing area.
+- Smooth-joined curve points never overshoot the points on either side.
+- Waveforms use one scale on every cable: 1.0 is always the same height.
+- Ask decisions as individual question boxes, each with a suggested answer.
 - Look: DSP textbook schematic. Symbols, right-angled cables, arrowheads, branch dots, and a small
   z^-1 on a cable that carries a loop's delay. Math symbols in italic serif, everything else monospace.
   Every value still shows beside its symbol.
@@ -42,9 +46,13 @@ except where "Answers" below settles something it left open.
 ## Behaviour chosen while building
 - Changing a unit switch leaves the number alone.
 - Pot and toggle positions belong to the patch, not the block, so two Pot 1 blocks agree.
-- Curve points are stored as 0 to 1 within the x and y range. The formula's relation to the
-  y range is undecided: ask at Stage 3.
-
+- Curve points and drawings are stored as 0 to 1 within the x and y range. Drawings keep the table's
+  resolution, up to 4096 values.
+- A formula with no finite value somewhere in the x range is refused, with the place named.
+- Smooth: an amount of 0 or less means no smoothing in ms and frozen in Hz. Raw coefficients are not limited.
+- Ramp keeps its phase as a 32-bit fraction, so rates come in steps of 0.000011 Hz.
+- Waveforms: 1 ms per canvas unit, lowest and highest value of each ms, moving from output to input.
+  Drawn as rectangles because stroked lines were several times slower.
 - The limiter is a plain ceiling with no release time, which is what keeps everything below it untouched.
 - int16 storage rounds to steps of 1/32767, with no dither.
 - A fault freezes the engine until Reset, which clears all state. Opening a file also clears it.
@@ -52,11 +60,12 @@ except where "Answers" below settles something it left open.
 
 - A block dropped on a cable turns to face the way the cable runs. A block already wired at its first
   input or its output only moves.
-- File version 2: x and y are a symbol's centre, plus `flip` and an optional cable `route`. Version 1 is
+- File version 3 added drawn and formula curves. In version 2, x and y became a symbol's centre, plus `flip` and an optional cable `route`. Version 1 is
   upgraded on open, autosaved undo history included.
 
 ## Layout
 - `dsp/primitives.h` holds each primitive once, for preview and export. `dsp/engine.c` runs a compiled patch.
+- `src/model/curve.ts` parses formulas and builds curve tables. `src/ui/curve-editor.ts` edits them.
 - `src/model/compile.ts` turns a patch into the engine's program. Its layout must match `engine_node` in `dsp/engine.h`.
 - `public/worklet.js` is the audio thread. `src/audio/` is the page's side. `public/engine.wasm` is built, not committed.
 - `src/model/` has no DOM code: block definitions, patch edits, loop marking, file format, history, decimals.

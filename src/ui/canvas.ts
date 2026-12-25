@@ -8,8 +8,8 @@ import type { Cable, Patch } from '../model/patch';
 import type { Store } from '../store';
 import { bodyBox, findPort, fullBox, patchBox, portsOf } from './geometry';
 import type { Box, Point, Port } from './geometry';
-import { branchDots, moveSegment, nearestSegment, routeAll } from './routing';
-import type { Route } from './routing';
+import { findBranches, moveSegment, nearestSegment, routeAll } from './routing';
+import type { Branches, Route } from './routing';
 import { MONO, arrow, drawExtras, drawSymbol, math } from './symbols';
 
 const TOUCH = 22; // half of a 44 pt target
@@ -17,6 +17,8 @@ const SLOP = 8; // movement before a press becomes a drag
 const SNAP = 44; // how close a dragged cable end must be to a port
 const ZOOM_MIN = 0.1;
 const ZOOM_MAX = 4;
+const WAVE = 14; // height of a signal at 1.0, in canvas units
+const WAVE_MAX = 22; // louder signals are cut off here on screen, one grid step
 const ONTO = 16; // how close a block's centre must be to a cable to join it, in canvas units
 
 export interface View { x: number; y: number; z: number }
@@ -56,9 +58,12 @@ export class PatchCanvas {
   private splice: Splice | null = null;
   private routes = new Map<number, Route>();
   private routed = '';
-  private dots: Point[] = [];
+  private branches: Branches = { dots: [], together: new Map() };
+  /** Recent output of a block as [low, high] rows of 1 ms, and where the next row goes. */
+  scope: (id: number) => Float32Array | undefined = () => undefined;
+  scopeHead: () => number = () => 0;
   private queued = false;
-  colors = { bg: '', grid: '', line: '', dim: '', accent: '' };
+  colors = { bg: '', grid: '', line: '', dim: '', accent: '', wave: '' };
   onColors: () => void = () => {};
 
   constructor(private el: HTMLCanvasElement, private store: Store) {
@@ -217,7 +222,7 @@ export class PatchCanvas {
     if (key === this.routed) return;
     this.routed = key;
     this.routes = routeAll(p, this.routes, moved);
-    this.dots = branchDots(p, this.routes);
+    this.branches = findBranches(p, this.routes);
   }
 
   // --- Finding what was touched --------------------------------------------
@@ -497,10 +502,12 @@ export class PatchCanvas {
       ctx.lineWidth = picked || onto ? thin * 2.5 : thin;
       stroke(pts);
       arrow(ctx, pts.at(-2)!, pts.at(-1)!);
-      if (cable.loopDelay) this.drawLoopDelay(pts, thin);
     }
     ctx.fillStyle = c.line;
-    for (const d of this.dots) { ctx.beginPath(); ctx.arc(d.x, d.y, 3.5, 0, Math.PI * 2); ctx.fill(); }
+    this.drawWaves(p, w, h, px);
+    for (const [cable, pts] of special) if (cable.loopDelay) this.drawLoopDelay(pts, thin);
+    ctx.fillStyle = c.line;
+    for (const d of this.branches.dots) { ctx.beginPath(); ctx.arc(d.x, d.y, 3.5, 0, Math.PI * 2); ctx.fill(); }
 
     const tl = this.toWorld({ x: 0, y: 0 });
     const br = this.toWorld({ x: w, y: h });
@@ -550,9 +557,62 @@ export class PatchCanvas {
     this.drawMs = performance.now() - t0;
   }
 
+  /**
+   * The signal on each cable, newest at the output and travelling towards the input: 1 ms per
+   * canvas unit, 1.0 always the same height. Cut off at WAVE_MAX, so nothing covers the canvas.
+   */
+  private drawWaves(p: Patch, w: number, h: number, px: number) {
+    const { ctx } = this;
+    const head = this.scopeHead();
+    const tl = this.toWorld({ x: 0, y: 0 });
+    const br = this.toWorld({ x: w, y: h });
+    const step = Math.max(1, Math.ceil(1.25 * px)); // no finer than the screen shows
+    const thin = Math.max(1, 0.9 * px);
+    ctx.fillStyle = this.colors.wave;
+    for (const cable of cablesOf(p)) {
+      const pts = this.routes.get(cable.id)?.points;
+      const rows = this.scope(cable.from);
+      if (!pts || !rows) continue;
+      const count = rows.length / 2;
+      const skip = this.branches.together.get(cable.id) ?? 0;
+      let start = 0;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const [a, b] = [pts[i]!, pts[i + 1]!];
+        const len = Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+        const [dx, dy] = [Math.sign(b.x - a.x), Math.sign(b.y - a.y)];
+        const end = Math.min(len, count - start);
+        if (Math.max(a.x, b.x) + 25 > tl.x && Math.min(a.x, b.x) - 25 < br.x && Math.max(a.y, b.y) + 25 > tl.y && Math.min(a.y, b.y) - 25 < br.y) {
+          let [below, above] = [-Infinity, Infinity]; // the step before, so steps join up
+          // Buckets are fixed in time, not on screen, so the wave slides instead of shimmering.
+          for (let s = Math.max(0, skip - start); s <= end; s += step) {
+            const at = Math.floor((head - 1 - start - s) / step) * step;
+            let low = Infinity;
+            let high = -Infinity;
+            for (let k = 0; k < step; k++) {
+              const r = (((at + k) % count) + count) % count * 2;
+              if (rows[r]! < low) low = rows[r]!;
+              if (rows[r + 1]! > high) high = rows[r + 1]!;
+            }
+            // One plain rectangle per step: thousands of these are far cheaper than a stroked line.
+            const from = Math.max(-WAVE_MAX, Math.min(WAVE_MAX, Math.min(low, above) * WAVE));
+            const to = Math.max(-WAVE_MAX, Math.min(WAVE_MAX, Math.max(high, below) * WAVE));
+            [below, above] = [low, high];
+            const tall = to - from + thin;
+            const wide = Math.min(step, end - s);
+            // Up is positive on level runs; on vertical ones, right is.
+            if (dx) ctx.fillRect(dx > 0 ? a.x + s : a.x - s - wide, a.y - to - thin / 2, wide, tall);
+            else ctx.fillRect(a.x + from - thin / 2, dy > 0 ? a.y + s : a.y - s - wide, tall, wide);
+          }
+        }
+        start += len;
+      }
+    }
+  }
+
   /** The one-sample delay a loop's closing cable carries, as a small box on its longest run. */
   private drawLoopDelay(pts: Point[], width: number) {
     const { ctx, colors: c } = this;
+    ctx.strokeStyle = c.accent;
     let at = pts[0]!;
     let most = -1;
     for (let i = 0; i + 1 < pts.length; i++) {

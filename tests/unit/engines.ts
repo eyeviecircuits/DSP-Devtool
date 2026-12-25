@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Block } from '../../src/model/blocks';
 import { compilePatch } from '../../src/model/compile';
+import { curveTable } from '../../src/model/curve';
 import { blocksOf, cableInto } from '../../src/model/patch';
 import type { Patch } from '../../src/model/patch';
 
@@ -22,8 +23,8 @@ export function buildC(name: string, sources: string[], extra: string[] = []): s
 
 export function native(exe: string, steps: Step[]): Result[] {
   const parts = steps.flatMap(({ patch, input }) => {
-    const program = compilePatch(patch);
-    return [Buffer.from(new Int32Array([input.length, program.byteLength / 32]).buffer), Buffer.from(program),
+    const { nodes, tables } = compilePatch(patch);
+    return [Buffer.from(new Int32Array([input.length, nodes.byteLength / 48, tables.length]).buffer), Buffer.from(nodes), Buffer.from(tables.buffer),
       Buffer.from(input.buffer, input.byteOffset, input.byteLength)];
   });
   const raw = execFileSync(exe, { input: Buffer.concat(parts), maxBuffer: 1 << 28 });
@@ -48,9 +49,10 @@ export function wasm() {
     c,
     output: outp,
     load(patch: Patch): number {
-      const program = compilePatch(patch);
-      new Uint8Array(mem, c.engine_program(), program.byteLength).set(new Uint8Array(program));
-      return c.engine_load(program.byteLength / 32);
+      const { nodes, tables } = compilePatch(patch);
+      new Uint8Array(mem, c.engine_program(), nodes.byteLength).set(new Uint8Array(nodes));
+      new Float32Array(mem, c.engine_tables(), tables.length).set(tables);
+      return c.engine_load(nodes.byteLength / 48);
     },
     run(input: Float32Array): Result {
       const out = new Float32Array(input.length);
@@ -68,10 +70,32 @@ export function wasm() {
 // --- The reference: slow, obvious, and written from the spec, not from the C -----------
 
 const f = Math.fround;
+const mod = (a: number, b: number) => ((a % b) + b) % b;
+function scramble(seed: number): number {
+  let s = seed >>> 0;
+  s = Math.imul(s ^ (s >>> 16), 0x85ebca6b);
+  s = Math.imul(s ^ (s >>> 13), 0xc2b2ae35);
+  return (s ^ (s >>> 16)) >>> 0;
+}
 const flush = (x: number) => (Math.abs(x) < 1.1754943508222875e-38 ? 0 : x);
 const toInt16 = (x: number) => (x >= 1 ? 32767 : x <= -1 ? -32767 : Math.trunc(f(f(x * 32767) + (x >= 0 ? 0.5 : -0.5))));
 
+/** 1 - exp(-u) in 32-bit steps. primitives_test.c checks the same sum against the real thing. */
+function oneMinusExp(u: number): number {
+  if (u > 32) return 1;
+  let halvings = 0;
+  while (u > 0.25) { u = f(u * 0.5); halvings++; }
+  let c = f(f(1 / 120) - f(u * f(1 / 720)));
+  for (const k of [1 / 24, 1 / 6, 0.5, 1]) c = f(f(k) - f(u * c));
+  c = f(u * c);
+  while (halvings--) c = f(c * f(2 - c));
+  return c;
+}
+
+interface Memory { type: string; y: number; phase: number; noise: number; seed: number; trigger: number }
+
 export class Reference {
+  private memory = new Map<number, Memory>();
   private last = new Map<number, number>();
   private past = new Map<number, number[]>(); // newest last
   private types = new Map<number, string>();
@@ -79,13 +103,16 @@ export class Reference {
 
   render(patch: Patch, input: Float32Array): Result {
     for (const [id, t] of this.types) {
-      if (patch.blocks[id]?.type !== t) { this.types.delete(id); this.last.delete(id); this.past.delete(id); }
+      if (patch.blocks[id]?.type !== t) { this.types.delete(id); this.last.delete(id); this.past.delete(id); this.memory.delete(id); }
     }
     const blocks = blocksOf(patch);
     const size = (b: Block) => b.numbers.max! + (b.switches.interp === 'cubic' ? 1 : 0);
     const stored = (b: Block, x: number) => (b.switches.storage === 'int16' ? f(toInt16(x) / 32767) : x);
     for (const b of blocks) {
       this.types.set(b.id, b.type);
+      let m = this.memory.get(b.id);
+      if (m?.type !== b.type) this.memory.set(b.id, m = { type: b.type, y: 0, phase: 0, noise: 0, seed: NaN, trigger: 0 });
+      if (b.type === 'noise' && m.seed !== b.numbers.seed) { m.seed = b.numbers.seed!; m.noise = scramble(m.seed); }
       if (b.type === 'delay') this.past.set(b.id, (this.past.get(b.id) ?? []).slice(-size(b)).map((x) => stored(b, x)));
     }
     const out = new Float32Array(input.length);
@@ -105,6 +132,31 @@ export class Reference {
         if (b.type === 'add') v = flush(f(read(b, 'a') + read(b, 'b')));
         if (b.type === 'multiply') v = flush(f(read(b, 'a') * read(b, 'b')));
         if (b.type === 'delay') v = this.delay(b, read(b, 'time'));
+        const m = this.memory.get(b.id)!;
+        const fired = (now: number) => { const yes = m.trigger <= 0 && now > 0; m.trigger = now; return yes; };
+        if (b.type === 'pot') v = flush(f(patch.pots[Number(b.switches.index) - 1]!));
+        if (b.type === 'toggle') v = patch.toggles[Number(b.switches.index) - 1]!;
+        if (b.type === 'compare') v = read(b, 'a') > read(b, 'b') ? 1 : 0;
+        if (b.type === 'hold') { const x = read(b, 'signal'); if (fired(read(b, 'trigger'))) m.y = x; v = m.y; }
+        if (b.type === 'curve') v = this.curve(b, read(b, 'signal'));
+        if (b.type === 'smooth') {
+          const x = read(b, 'signal');
+          const a = read(b, 'amount');
+          let c = a;
+          if (b.switches.unit === 'ms') c = a > 0 ? oneMinusExp(f(1 / f(a * 48))) : 1;
+          if (b.switches.unit === 'Hz') c = a > 0 ? oneMinusExp(f(a * f(f(2 * Math.PI) / 48000))) : 0;
+          v = m.y = c === 1 ? x : flush(f(m.y + f(c * f(x - m.y))));
+        }
+        if (b.type === 'ramp') {
+          const turns = f(read(b, 'rate') / 48000);
+          if (fired(read(b, 'reset'))) m.phase = 0;
+          v = Math.floor(m.phase / 256) / 2 ** 24;
+          m.phase = mod(m.phase + Math.trunc(f(turns % 1) * 2 ** 32), 2 ** 32);
+        }
+        if (b.type === 'noise') {
+          m.noise = (Math.imul(m.noise, 1664525) + 1013904223) >>> 0;
+          v = (m.noise >>> 8) / 2 ** 23 - 1;
+        }
         if (!Number.isFinite(v)) this.fault ||= b.id;
         now.set(b.id, v);
         return v;
@@ -122,6 +174,26 @@ export class Reference {
       this.last = now;
     }
     return { out, fault: this.fault };
+  }
+
+  private curve(b: Block, x: number): number {
+    const t = curveTable(b);
+    const last = t.length - 1;
+    const [lo, hi] = [f(b.numbers.xmin!), f(b.numbers.xmax!)];
+    const scale = f(last / f(hi - lo));
+    let pos = f(f(x - lo) * scale);
+    if (x < lo || x > hi) {
+      if (b.switches.outside === 'hold') return flush(x < lo ? t[0]! : t[last]!);
+      if (b.switches.outside === 'extend') {
+        return flush(x < lo ? f(t[0]! + f(f(f(t[1]! - t[0]!) * scale) * f(x - lo)))
+          : f(t[last]! + f(f(f(t[last]! - t[last - 1]!) * scale) * f(x - hi))));
+      }
+      pos = f(pos - f(f(Math.floor(f(pos / last))) * last));
+    }
+    if (!(pos > 0)) return flush(t[0]!);
+    if (pos >= last) return flush(t[last]!);
+    const i = Math.floor(pos);
+    return flush(f(t[i]! + f(f(t[i + 1]! - t[i]!) * f(pos - i))));
   }
 
   private delay(b: Block, raw: number): number {

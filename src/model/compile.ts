@@ -1,16 +1,26 @@
 // Turns a patch into the flat program the C engine runs. Layout: engine_node in dsp/engine.h.
+import { BLOCK_DEFS } from './blocks';
 import type { Block } from './blocks';
+import { MAX_TABLE, curveTable } from './curve';
 import { blocksOf, cableInto, cablesOf, sameSample } from './patch';
 import type { Patch } from './patch';
 
 export const MAX_NODES = 1024;
-export const NODE_WORDS = 8;
+export const NODE_WORDS = 12;
 
-const NODE_TYPES: Partial<Record<Block['type'], number>> = { in: 1, out: 2, delay: 3, add: 4, multiply: 5 };
-const INPUTS: Partial<Record<Block['type'], string[]>> = {
-  out: ['signal'], delay: ['signal', 'time'], add: ['a', 'b'], multiply: ['a', 'b'],
+const TYPES: Record<Block['type'], number> = {
+  in: 1, out: 2, delay: 3, add: 4, multiply: 5, curve: 6, smooth: 7, ramp: 8, noise: 9, compare: 10, hold: 11, pot: 12, toggle: 12,
 };
-const INTERP = ['none', 'linear', 'cubic'];
+const SILENT = 0;
+
+export interface Program {
+  nodes: ArrayBuffer;
+  /** Block numbers in evaluation order. */
+  ids: number[];
+  tables: Float32Array<ArrayBuffer>;
+  /** Curves whose tables didn't fit in the preview. */
+  noMemory: number[];
+}
 
 /** Evaluation order: every block after the ones it needs in the same sample. */
 export function evaluationOrder(p: Patch): Block[] {
@@ -41,30 +51,54 @@ export function evaluationOrder(p: Patch): Block[] {
   return order;
 }
 
-export function compilePatch(p: Patch): ArrayBuffer {
+export function compilePatch(p: Patch): Program {
   const order = evaluationOrder(p);
   if (order.length > MAX_NODES) throw new Error(`The preview plays at most ${MAX_NODES} blocks.`);
   const index = new Map(order.map((b, i) => [b.id, i]));
-  const buffer = new ArrayBuffer(order.length * NODE_WORDS * 4);
-  const ints = new Int32Array(buffer);
-  const floats = new Float32Array(buffer);
+  const nodes = new ArrayBuffer(order.length * NODE_WORDS * 4);
+  const ints = new Int32Array(nodes);
+  const floats = new Float32Array(nodes);
+  const tables: Float32Array[] = [];
+  const noMemory: number[] = [];
+  let used = 0;
+
   order.forEach((b, i) => {
     const at = i * NODE_WORDS;
+    const option = (key: string) => BLOCK_DEFS[b.type].switches.find((s) => s.key === key)!.options.indexOf(b.switches[key]!);
     ints[at] = b.id;
-    ints[at + 1] = NODE_TYPES[b.type] ?? 0;
-    if (b.type === 'delay') {
-      ints[at + 2] = INTERP.indexOf(b.switches.interp!)
-        | (b.switches.storage === 'int16' ? 4 : 0) | (b.switches.unit === 'ms' ? 8 : 0);
-      ints[at + 3] = b.numbers.max!;
-    }
-    const inputs = INPUTS[b.type] ?? [];
-    for (let k = 0; k < 2; k++) {
-      const key = inputs[k];
-      const cable = key ? cableInto(p, b.id, key) : undefined;
+    ints[at + 1] = TYPES[b.type];
+    BLOCK_DEFS[b.type].inputs.forEach(({ key }, k) => {
+      const cable = cableInto(p, b.id, key);
       const from = cable ? index.get(cable.from)! : 0;
       ints[at + 4 + 2 * k] = !cable ? -1 : cable.loopDelay ? -2 - from : from;
-      floats[at + 5 + 2 * k] = key ? b.numbers[key]! : 0;
+      floats[at + 5 + 2 * k] = b.numbers[key]!;
+    });
+    switch (b.type) {
+      case 'delay':
+        ints[at + 2] = option('interp') | option('storage') << 2 | option('unit') << 3;
+        ints[at + 3] = b.numbers.max!;
+        break;
+      case 'curve': {
+        const size = b.numbers.size!;
+        if (used + size > MAX_TABLE) { ints[at + 1] = SILENT; noMemory.push(b.id); break; }
+        ints[at + 2] = option('outside');
+        ints[at + 3] = size;
+        floats[at + 8] = b.numbers.xmin!;
+        floats[at + 9] = b.numbers.xmax!;
+        ints[at + 10] = used;
+        tables.push(curveTable(b));
+        used += size;
+        break;
+      }
+      case 'smooth': ints[at + 2] = option('unit'); break;
+      case 'noise': ints[at + 10] = b.numbers.seed! | 0; break;
+      case 'pot': floats[at + 8] = p.pots[Number(b.switches.index) - 1]!; break;
+      case 'toggle': floats[at + 8] = p.toggles[Number(b.switches.index) - 1]!; break;
     }
   });
-  return buffer;
+
+  const all = new Float32Array(used);
+  let to = 0;
+  for (const t of tables) { all.set(t, to); to += t.length; }
+  return { nodes, ids: order.map((b) => b.id), tables: all, noMemory };
 }

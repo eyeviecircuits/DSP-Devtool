@@ -1,12 +1,13 @@
 // Draws the blocks as signal-flow symbols.
 import type { Block } from '../model/blocks';
+import { curveFunction } from '../model/curve';
 import { formatNumber } from '../model/decimal';
 import { cableInto } from '../model/patch';
 import type { Patch } from '../model/patch';
 import { bodyBox, fitsInside, labelsOf, portsOf } from './geometry';
 import type { Point, Port } from './geometry';
 
-export interface Colors { bg: string; grid: string; line: string; dim: string; accent: string }
+export interface Colors { bg: string; grid: string; line: string; dim: string; accent: string; wave: string }
 type Ctx = CanvasRenderingContext2D;
 
 export const MONO = 'ui-monospace, Menlo, monospace';
@@ -40,6 +41,25 @@ export function arrow(ctx: Ctx, from: Point, tip: Point) {
 }
 
 const minus = (s: string) => s.replace(/-/g, '\u2212');
+
+const paths = new WeakMap<object, { key: string; path: Path2D }>();
+/** The curve drawn into a w by h box whose edges are the block's x and y range. */
+export function curvePath(b: Block, w: number, h: number): Path2D {
+  const n = b.numbers;
+  const key = [w, h, n.xmin, n.xmax, n.ymin, n.ymax, b.switches.join].join();
+  const old = paths.get(b.shape!);
+  if (old?.key === key) return old.path;
+  const f = curveFunction(b);
+  const path = new Path2D();
+  const span = n.ymax! - n.ymin!;
+  const steps = Math.max(2, Math.round(w * 1.5));
+  for (let i = 0; i <= steps; i++) {
+    const v = span ? (f(i / steps) - n.ymin!) / span : 0.5;
+    path.lineTo(i / steps * w, Math.max(-9 * h, Math.min(10 * h, h * (1 - v))));
+  }
+  paths.set(b.shape!, { key, path });
+  return path;
+}
 
 function delayRuns(p: Patch, b: Block): Run[] {
   if (cableInto(p, b.id, 'time')) return [['z', 'italic'], ['\u2212M', 'sup']];
@@ -90,9 +110,11 @@ export function drawSymbol(ctx: Ctx, p: Patch, b: Block, c: Colors, width: numbe
       ctx.lineWidth = width * 0.6; ctx.strokeStyle = c.dim;
       ctx.beginPath(); ctx.moveTo(k.x0 + 6, y); ctx.lineTo(k.x1 - 6, y); ctx.moveTo(x, k.y0 + 5); ctx.lineTo(x, k.y1 - 5); ctx.stroke();
       ctx.restore();
-      ctx.beginPath();
-      for (const [u, v] of b.shape!.points) ctx.lineTo(k.x0 + 6 + u * (k.x1 - k.x0 - 12), k.y1 - 5 - v * (k.y1 - k.y0 - 10));
-      ctx.stroke();
+      ctx.save();
+      ctx.beginPath(); ctx.rect(k.x0 + 3, k.y0 + 3, k.x1 - k.x0 - 6, k.y1 - k.y0 - 6); ctx.clip();
+      ctx.translate(k.x0 + 6, k.y0 + 5);
+      ctx.stroke(curvePath(b, k.x1 - k.x0 - 12, k.y1 - k.y0 - 10));
+      ctx.restore();
       ink(); math(ctx, [['f', 'italic'], ['('], ['x', 'italic'], [')']], x, over, 17);
       break;
     }

@@ -79,6 +79,95 @@ int main(void)
     CHECK_EQ(dsp_delay_read(&d, DSP_INT16, DSP_INTERP_NONE, 1.0f), 1.0f);
 
     CHECK_EQ(dsp_ms_to_samples(10.0f), 480.0f);
+
+    { /* Curve: y = x table over -1..1 */
+        static const float t[5] = { -1.0f, -0.5f, 0.0f, 0.5f, 1.0f }, bend[3] = { 0.0f, 1.0f, 0.5f };
+        const dsp_curve id = { t, 5, -1.0f, 1.0f }, b = { bend, 3, 0.0f, 4.0f };
+        CHECK_EQ(dsp_curve_read(&id, DSP_EXTEND, 0.25f), 0.25f);
+        CHECK_EQ(dsp_curve_read(&id, DSP_EXTEND, 7.0f), 7.0f);
+        CHECK_EQ(dsp_curve_read(&id, DSP_EXTEND, -7.0f), -7.0f);
+        CHECK_EQ(dsp_curve_read(&id, DSP_HOLD_ENDS, 7.0f), 1.0f);
+        CHECK_EQ(dsp_curve_read(&id, DSP_HOLD_ENDS, -7.0f), -1.0f);
+        CHECK_EQ(dsp_curve_read(&id, DSP_WRAP, 1.5f), -0.5f);
+        CHECK_EQ(dsp_curve_read(&id, DSP_WRAP, -1.5f), 0.5f);
+        CHECK_EQ(dsp_curve_read(&id, DSP_WRAP, 6.25f), 0.25f);
+        CHECK_EQ(dsp_curve_read(&id, DSP_WRAP, 1e30f), -1.0f);
+        CHECK_EQ(dsp_curve_read(&b, DSP_HOLD_ENDS, 1.0f), 0.5f);
+        CHECK_EQ(dsp_curve_read(&b, DSP_HOLD_ENDS, 2.0f), 1.0f);
+        CHECK_EQ(dsp_curve_read(&b, DSP_HOLD_ENDS, 4.0f), 0.5f);
+        CHECK_EQ(dsp_curve_read(&b, DSP_EXTEND, 6.0f), 0.0f);
+        CHECK_EQ(dsp_curve_read(&b, DSP_EXTEND, -2.0f), -1.0f);
+    }
+    { /* Smooth */
+        dsp_smooth s = { 0 };
+        double worst = 0.0;
+        float y = 0.0f;
+        for (i = 0; i < 4000; i++) { /* our 1 - exp(-u) against the real one, u from 1e-7 to 40 */
+            const float u = (float)(1e-7 * pow(4e8, i / 3999.0));
+            const double want = -expm1(-(double)u), e = fabs(dsp_one_minus_exp(u) - want) / want;
+            if (e > worst) worst = e;
+        }
+        printf("1 - exp(-u): worst relative error %.2g\n", worst);
+        CHECK(worst < 1e-6);
+        CHECK_EQ(dsp_smooth_next(&s, DSP_MS, 0.1234567f, 0.0f), 0.1234567f); /* exactly no smoothing */
+        CHECK_EQ(dsp_smooth_next(&s, DSP_COEFF, 0.7f, 1.0f), 0.7f);
+        CHECK_EQ(dsp_smooth_next(&s, DSP_COEFF, 5.0f, 0.0f), 0.7f);
+        CHECK_EQ(dsp_smooth_next(&s, DSP_HZ, 5.0f, 0.0f), 0.7f);
+        CHECK_EQ(dsp_smooth_next(&s, DSP_COEFF, 1.7f, 0.5f), 1.2f);
+        memset(&s, 0, sizeof s);
+        for (i = 0; i < 480; i++) y = dsp_smooth_next(&s, DSP_MS, 1.0f, 10.0f); /* 10 ms covers 63.2% */
+        CHECK(fabsf(y - 0.63212056f) < 1e-4f);
+        memset(&s, 0, sizeof s);
+        for (i = 0; i < 48000; i++) y = dsp_smooth_next(&s, DSP_HZ, 1.0f, 0.1f); /* slow rates stay accurate */
+        CHECK(fabsf(y - (float)(1.0 - exp(-2.0 * 3.14159265358979 * 0.1))) < 1e-3f);
+    }
+    { /* Ramp */
+        dsp_ramp r = { 0 };
+        float y = 0.0f, top = 0.0f;
+        CHECK_EQ(dsp_ramp_next(&r, 0.0f, 0.0f), 0.0f);
+        CHECK_EQ(dsp_ramp_next(&r, 12000.0f, 0.0f), 0.0f);
+        CHECK_EQ(dsp_ramp_next(&r, 12000.0f, 0.0f), 0.25f);
+        CHECK_EQ(dsp_ramp_next(&r, 12000.0f, 1.0f), 0.0f);  /* reset */
+        CHECK_EQ(dsp_ramp_next(&r, 12000.0f, 1.0f), 0.25f); /* still high: no new reset */
+        CHECK_EQ(dsp_ramp_next(&r, -12000.0f, 0.0f), 0.5f);
+        CHECK_EQ(dsp_ramp_next(&r, -12000.0f, 0.0f), 0.25f);
+        CHECK_EQ(dsp_ramp_next(&r, -12000.0f, 0.0f), 0.0f);
+        CHECK_EQ(dsp_ramp_next(&r, -12000.0f, 0.0f), 0.75f);
+        memset(&r, 0, sizeof r);
+        for (i = 0; i <= 4800000; i++) { y = dsp_ramp_next(&r, 0.007f, 0.0f); if (y > top) top = y; } /* 100 s */
+        /* Rates come in steps of 48000 / 2^32 Hz, so 100 s can be off by 100 of those. */
+        CHECK(fabsf(y - 0.7f) < 100.0f * 48000.0f / 4294967296.0f && top < 1.0f);
+        memset(&r, 0, sizeof r);
+        for (i = 0; i < 100; i++) { y = dsp_ramp_next(&r, 1e30f, 0.0f); CHECK(y >= 0.0f && y < 1.0f); }
+    }
+    { /* Noise: even, repeatable, different for each seed */
+        uint32_t a = dsp_noise_start(0), b = dsp_noise_start(0), c = dsp_noise_start(1);
+        double sum = 0.0, squares = 0.0, against = 0.0, next = 0.0;
+        float lo = 1.0f, hi = -1.0f, last = 0.0f;
+        for (i = 0; i < 1000000; i++) {
+            const float x = dsp_noise_next(&a), z = dsp_noise_next(&c);
+            if (x != dsp_noise_next(&b)) { CHECK(!"same seed, same noise"); break; }
+            sum += x; squares += x * x; against += x * z; next += x * last; last = x;
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+        CHECK(lo >= -1.0f && lo < -0.9999f && hi < 1.0f && hi > 0.9999f);
+        CHECK(fabs(sum / 1e6) < 3e-3 && fabs(squares / 1e6 - 1.0 / 3.0) < 3e-3);
+        CHECK(fabs(against / 1e6) < 3e-3 && fabs(next / 1e6) < 3e-3);
+    }
+    { /* Compare, triggers, Hold */
+        dsp_hold h = { 0 };
+        float last = 0.0f;
+        CHECK_EQ(dsp_compare(1.0f, 0.5f), 1.0f);
+        CHECK_EQ(dsp_compare(0.5f, 0.5f), 0.0f);
+        CHECK(!dsp_rising(&last, -1.0f) && !dsp_rising(&last, 0.0f) && dsp_rising(&last, 0.001f) && !dsp_rising(&last, 5.0f));
+        CHECK(!dsp_rising(&last, 0.0f) && dsp_rising(&last, 1.0f));
+        CHECK_EQ(dsp_hold_next(&h, 3.0f, 0.0f), 0.0f);
+        CHECK_EQ(dsp_hold_next(&h, 4.0f, 1.0f), 4.0f);
+        CHECK_EQ(dsp_hold_next(&h, 5.0f, 1.0f), 4.0f);
+        CHECK_EQ(dsp_hold_next(&h, 6.0f, -1.0f), 4.0f);
+        CHECK_EQ(dsp_hold_next(&h, 7.0f, 0.5f), 7.0f);
+    }
     if (!failures) puts("primitives ok");
     return failures != 0;
 }

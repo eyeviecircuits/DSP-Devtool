@@ -8,6 +8,7 @@ import { Storage } from './storage';
 import { Store } from './store';
 import { PatchCanvas } from './ui/canvas';
 import type { View } from './ui/canvas';
+import { CurveEditor } from './ui/curve-editor';
 import { Inspector, button, h } from './ui/inspector';
 import { bodyBox, portsOf } from './ui/geometry';
 import { drawSymbol, math } from './ui/symbols';
@@ -19,7 +20,15 @@ const store = new Store();
 const canvas = new PatchCanvas($<HTMLCanvasElement>('canvas'), store);
 const player = new Player(__BUILD__);
 const inspector = new Inspector($('panel'), $('keypad'), store, () => canvas.select(null));
-canvas.onSelect = (s) => inspector.show(s);
+const curveEditor = new CurveEditor($('curve'), store, () => canvas.colors);
+inspector.onShape = () => curveEditor.toggle(canvas.selection?.kind === 'block' ? canvas.selection.id : 0);
+canvas.onSelect = (s) => {
+  curveEditor.close();
+  inspector.show(s);
+};
+canvas.scope = (id) => player.scope.get(id);
+canvas.scopeHead = () => player.scopeHead;
+player.onScope = () => canvas.redraw();
 canvas.clearArea = () => ({
   x0: 0, y0: $('toolbar').getBoundingClientRect().bottom, x1: innerWidth,
   y1: ($('panel').hidden ? $('palette') : $('panel')).getBoundingClientRect().top,
@@ -44,7 +53,10 @@ name.addEventListener('keydown', (e) => { if (e.key === 'Enter') name.blur(); })
 name.addEventListener('blur', () => scrollTo(0, 0)); // iPadOS leaves the page shifted after its keyboard closes
 
 // Safari keeps the field focused when something else is tapped, so finish the edit here.
-addEventListener('pointerdown', (e) => { if (e.target !== name) name.blur(); }, { capture: true });
+addEventListener('pointerdown', (e) => {
+  const field = document.activeElement;
+  if (field instanceof HTMLInputElement && field !== e.target) field.blur();
+}, { capture: true });
 
 const step = (which: 'undo' | 'redo') => {
   inspector.discardTyped();
@@ -196,7 +208,7 @@ function drawPalette() {
     b.prepend(icon);
   }
 }
-canvas.onColors = drawPalette;
+canvas.onColors = () => { drawPalette(); curveEditor.draw(); };
 drawPalette();
 
 // --- Keyboard, for the laptop ------------------------------------------------

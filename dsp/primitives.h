@@ -96,4 +96,151 @@ static inline void dsp_delay_write(dsp_delay *d, int storage, float x)
 
 static inline float dsp_ms_to_samples(float ms) { return ms * (DSP_SAMPLE_RATE / 1000.0f); }
 
+/* ---- Curve ----------------------------------------------------------------
+ * A table of size points spread evenly from xmin to xmax, read with linear
+ * interpolation. */
+
+enum { DSP_HOLD_ENDS, DSP_EXTEND, DSP_WRAP };
+
+typedef struct {
+    const float *table;
+    int32_t size; /* at least 2 */
+    float xmin, xmax;
+} dsp_curve;
+
+static inline float dsp_curve_read(const dsp_curve *c, int outside, float x)
+{
+    const float *t = c->table;
+    const int32_t last = c->size - 1;
+    const float scale = (float)last / (c->xmax - c->xmin);
+    float pos = (x - c->xmin) * scale;
+    int32_t i;
+
+    if (x < c->xmin || x > c->xmax) {
+        if (outside == DSP_HOLD_ENDS) return dsp_flush(x < c->xmin ? t[0] : t[last]);
+        if (outside == DSP_EXTEND) { /* carry on along the end segments */
+            return dsp_flush(x < c->xmin ? t[0] + (t[1] - t[0]) * scale * (x - c->xmin)
+                                         : t[last] + (t[last] - t[last - 1]) * scale * (x - c->xmax));
+        }
+        {   /* repeat every xmax - xmin */
+            const float turns = pos / (float)last;
+            int32_t whole = 0;
+            if (turns < 8388608.0f && turns > -8388608.0f) {
+                whole = (int32_t)turns;
+                if ((float)whole > turns) whole--;
+                pos -= (float)whole * (float)last;
+            } else pos = 0.0f;
+        }
+    }
+    if (!(pos > 0.0f)) return dsp_flush(t[0]);
+    if (pos >= (float)last) return dsp_flush(t[last]);
+    i = (int32_t)pos;
+    return dsp_flush(t[i] + (t[i + 1] - t[i]) * (pos - (float)i));
+}
+
+/* ---- Smooth ---------------------------------------------------------------
+ * One-pole low-pass: y += c * (x - y). Start the state at all zeros. */
+
+enum { DSP_HZ, DSP_MS, DSP_COEFF };
+
+typedef struct {
+    float y;
+    float amount, c; /* c is only worked out again when the amount changes */
+    int32_t unit, ready;
+} dsp_smooth;
+
+/* 1 - exp(-u) for u >= 0. Our own, so every platform gives the same bits. */
+static inline float dsp_one_minus_exp(float u)
+{
+    int halvings = 0;
+    float c;
+    if (u > 32.0f) return 1.0f;
+    while (u > 0.25f) { u *= 0.5f; halvings++; }
+    c = u * (1.0f - u * (0.5f - u * (0.16666667f - u * (0.041666668f - u * (0.008333334f - u * 0.0013888889f)))));
+    while (halvings-- > 0) c = c * (2.0f - c);
+    return c;
+}
+
+static inline float dsp_smooth_coeff(int unit, float amount)
+{
+    if (unit == DSP_COEFF) return amount;
+    if (unit == DSP_MS) return amount > 0.0f ? dsp_one_minus_exp(1.0f / dsp_ms_to_samples(amount)) : 1.0f;
+    return amount > 0.0f ? dsp_one_minus_exp(amount * (6.2831855f / DSP_SAMPLE_RATE)) : 0.0f;
+}
+
+static inline float dsp_smooth_next(dsp_smooth *s, int unit, float x, float amount)
+{
+    if (!s->ready || amount != s->amount || unit != s->unit) {
+        s->c = dsp_smooth_coeff(unit, amount);
+        s->amount = amount;
+        s->unit = unit;
+        s->ready = 1;
+    }
+    s->y = s->c == 1.0f ? x : dsp_flush(s->y + s->c * (x - s->y)); /* 1 passes x through exactly */
+    return s->y;
+}
+
+/* ---- Triggers -------------------------------------------------------------
+ * Fires when a signal goes from <= 0 to > 0. last starts at 0. */
+
+static inline int dsp_rising(float *last, float now)
+{
+    const int fired = *last <= 0.0f && now > 0.0f;
+    *last = now;
+    return fired;
+}
+
+/* ---- Ramp -----------------------------------------------------------------
+ * The phase is a 32-bit fraction of a turn, so slow rates stay accurate: rates
+ * come in steps of 48000 / 2^32 = 0.000011 Hz.
+ * Start the state at all zeros. */
+
+typedef struct {
+    uint32_t phase, step;
+    float rate, last_reset;
+} dsp_ramp;
+
+static inline float dsp_ramp_next(dsp_ramp *r, float rate, float reset)
+{
+    float y;
+    if (rate != r->rate) {
+        float turns = rate / DSP_SAMPLE_RATE;
+        turns = turns < 8388608.0f && turns > -8388608.0f ? turns - (float)(int32_t)turns : 0.0f;
+        r->step = (uint32_t)(int64_t)(turns * 4294967296.0f);
+        r->rate = rate;
+    }
+    if (dsp_rising(&r->last_reset, reset)) r->phase = 0;
+    y = (float)(r->phase >> 8) * (1.0f / 16777216.0f); /* 0 up to, but never, 1 */
+    r->phase += r->step;
+    return y;
+}
+
+/* ---- Noise ----------------------------------------------------------------
+ * The same seed always gives the same noise. */
+
+static inline uint32_t dsp_noise_start(uint32_t seed)
+{
+    seed ^= seed >> 16; seed *= 0x85ebca6bu;
+    seed ^= seed >> 13; seed *= 0xc2b2ae35u;
+    return seed ^ (seed >> 16);
+}
+
+static inline float dsp_noise_next(uint32_t *state)
+{
+    *state = *state * 1664525u + 1013904223u;
+    return dsp_flush((float)((int32_t)(*state >> 8) - 8388608) * (1.0f / 8388608.0f));
+}
+
+/* ---- Compare and Hold ----------------------------------------------------- */
+
+static inline float dsp_compare(float a, float b) { return a > b ? 1.0f : 0.0f; }
+
+typedef struct { float held, last_trigger; } dsp_hold;
+
+static inline float dsp_hold_next(dsp_hold *h, float x, float trigger)
+{
+    if (dsp_rising(&h->last_trigger, trigger)) h->held = x;
+    return h->held;
+}
+
 #endif

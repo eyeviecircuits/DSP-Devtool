@@ -94,7 +94,9 @@ export function labelsOf(p: Patch, b: Block): Label[] {
   if (b.type === 'curve') {
     line(`x ${num('xmin')}..${num('xmax')}`);
     line(`y ${num('ymin')}..${num('ymax')}`);
-    line(`${w.outside} ${w.join} ${num('size')}`);
+    const shape = b.shape!;
+    line(`${w.outside} ${shape.kind === 'points' ? w.join : shape.kind} ${num('size')}`);
+    if (shape.kind === 'formula') line(shape.text);
   }
   if (b.type === 'noise') line(`seed ${num('seed')}`);
   if (b.type === 'pot') line(formatNumber(p.pots[Number(w.index) - 1]!), 'value');

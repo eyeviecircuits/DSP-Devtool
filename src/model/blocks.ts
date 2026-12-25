@@ -1,15 +1,16 @@
 // What each block is: its inputs, numbers and switches, and their starting values.
+import { formulaProblem } from './curve';
 import { FLOAT32_MAX, formatNumber } from './decimal';
 
 export type BlockType =
   | 'delay' | 'add' | 'multiply' | 'curve' | 'smooth' | 'ramp' | 'noise' | 'compare' | 'hold'
   | 'in' | 'out' | 'pot' | 'toggle';
 
-export interface CurveShape {
-  kind: 'points';
-  /** 0..1 within the block's x and y range. */
-  points: [number, number][];
-}
+/** Drawn values and points are 0..1 within the block's x and y range. A formula gives y itself. */
+export type CurveShape =
+  | { kind: 'points'; points: [number, number][] }
+  | { kind: 'drawn'; values: number[] }
+  | { kind: 'formula'; text: string };
 
 export interface Block {
   id: number;
@@ -107,26 +108,21 @@ export function numberProblem(b: Block, key: string, v: number): string | null {
   if (b.type === 'delay' && key === 'max') return whole(minDelay(b), 0x7fffffff);
   if (b.type === 'noise' && key === 'seed') return whole(0, 0xffffffff);
   if (b.type === 'curve') {
-    if (key === 'size') return whole(2, 0x7fffffff);
-    if (key === 'xmin' && !(v < b.numbers.xmax!)) return `must be below x max (${formatNumber(b.numbers.xmax!)})`;
-    if (key === 'xmax' && !(v > b.numbers.xmin!)) return `must be above x min (${formatNumber(b.numbers.xmin!)})`;
+    if (key === 'size' && whole(2, 0x7fffffff)) return whole(2, 0x7fffffff);
+    if (key === 'xmin' && !(Math.fround(v) < Math.fround(b.numbers.xmax!))) return `must be below x max (${formatNumber(b.numbers.xmax!)})`;
+    if (key === 'xmax' && !(Math.fround(v) > Math.fround(b.numbers.xmin!))) return `must be above x min (${formatNumber(b.numbers.xmin!)})`;
+    if (b.shape?.kind === 'formula' && ['size', 'xmin', 'xmax'].includes(key)) {
+      return formulaProblem(b.shape.text, { ...b.numbers, [key]: v });
+    }
   }
   return null;
 }
 
-/** Blocks that make sound so far. The rest output 0. */
-const SOUNDING: BlockType[] = ['in', 'out', 'delay', 'add', 'multiply'];
-export const NO_SOUND = 'no sound until Stage 3';
-
 /** Notes that must stand out, and that the block itself always shows. */
-export const isWarning = (note: string) => note === NO_SOUND || /^(CLIPS|held)/.test(note);
+export const isWarning = (note: string) => /^(CLIPS|held)/.test(note);
 
 /** Real limits and units, shown on the block and in the inspector. */
 export function limitNotes(b: Block, timeConnected: boolean): string[] {
-  return SOUNDING.includes(b.type) ? unitNotes(b, timeConnected) : [NO_SOUND, ...unitNotes(b, timeConnected)];
-}
-
-function unitNotes(b: Block, timeConnected: boolean): string[] {
   if (b.type === 'delay') {
     const min = minDelay(b);
     const max = b.numbers.max!;
@@ -140,9 +136,9 @@ function unitNotes(b: Block, timeConnected: boolean): string[] {
     return notes;
   }
   if (b.type === 'smooth') {
-    if (b.switches.unit === 'ms') return ['ms to 63% of a step', '0 = no smoothing'];
-    if (b.switches.unit === 'coeff') return ['1 = no smoothing', '0 = output frozen'];
-    return ['0 = output frozen'];
+    if (b.switches.unit === 'ms') return ['ms to 63% of a step', '0 or less = no smoothing'];
+    if (b.switches.unit === 'coeff') return ['1 = no smoothing, 0 = frozen', 'below 0 or above 2 runs away'];
+    return ['0 or less = output frozen'];
   }
   if (b.type === 'ramp') return ['rate in Hz'];
   return [];

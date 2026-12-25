@@ -45,6 +45,9 @@ export class Inspector {
   private message = '';
   private frozen = false;
 
+  /** Opens or closes the shape editor of the selected Curve. */
+  onShape: () => void = () => {};
+
   constructor(private el: HTMLElement, private pad: HTMLElement, private store: Store, private close: () => void) {
     store.subscribe((e) => (e === 'commit' ? this.render() : this.refresh?.()));
     addEventListener('keydown', (e) => this.key(e));
@@ -140,6 +143,7 @@ export class Inspector {
     this.head(blockName(b),
       button('Flip', () => { this.flush(); this.store.commit(flipBlock(this.store.base, b.id)); }),
       button('Delete block', () => { this.typed = null; this.store.commit(removeBlock(this.store.base, b.id)); }, 'delete'));
+    if (b.type === 'curve') this.group('shape', button('Edit shape', () => this.onShape()));
     // The main number and the switches first. Other inputs, often plugged in, come last.
     const numbers = [...d.inputs, ...d.numbers.filter((n) => n.key === FIRST[b.type]), ...(b.type === 'pot' ? [{ key: 'position', label: 'position', start: 0 }] : [])];
     numbers.sort((x, y) => Number(y.key === FIRST[b.type]) - Number(x.key === FIRST[b.type]));
