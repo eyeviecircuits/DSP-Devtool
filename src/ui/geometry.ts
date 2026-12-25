@@ -1,6 +1,6 @@
 // The size of each symbol and where its inputs and output are, facing right.
 // Everything a cable can touch is on the grid, so level blocks give straight cables.
-import { BLOCK_DEFS, GRID, delayBytes, formatKB, isWarning, limitNotes, minDelay } from '../model/blocks';
+import { BLOCK_DEFS, GRID, inputsOf, delayBytes, formatKB, isWarning, limitNotes, minDelay } from '../model/blocks';
 import type { Block, BlockType } from '../model/blocks';
 import { formatNumber } from '../model/decimal';
 import { cableInto } from '../model/patch';
@@ -14,7 +14,9 @@ export interface Port { block: number; input: string | null; tip: Point; tail: P
 
 interface Shape { w0: number; w1: number; h: number; tip?: number; below?: { key: string; x: number }; rows?: number[] }
 // w0, w1: extent left and right of the centre. h: half height. tip: where lines meet a symbol smaller than its box.
-const SHAPES: Record<BlockType, Shape> = {
+const SHAPES: Record<Exclude<BlockType, 'group'>, Shape> = {
+  gin: { w0: 22, w1: 22, h: 22, tip: 5 },
+  gout: { w0: 22, w1: 22, h: 22, tip: 5 },
   in: { w0: 22, w1: 22, h: 22, tip: 5 },
   out: { w0: 22, w1: 22, h: 22, tip: 5 },
   delay: { w0: 66, w1: 66, h: 22, below: { key: 'time', x: -44 } },
@@ -30,11 +32,20 @@ const SHAPES: Record<BlockType, Shape> = {
   toggle: { w0: 22, w1: 22, h: 22 },
 };
 
+/** A group is a box wide enough for its name, with its inputs down one side. */
+function shapeOf(b: Block): Shape {
+  if (b.type !== 'group') return SHAPES[b.type];
+  const n = b.ports!.length;
+  const text = Math.max(b.title!.length * 9.5 + 20, n > 1 ? Math.max(...b.ports!.map((p) => p.label.length)) * 6.7 + b.title!.length * 9.5 + 34 : 0);
+  const half = Math.max(2, Math.ceil(text / 2 / GRID)) * GRID;
+  return { w0: half, w1: half, h: Math.max(1, n) * GRID, rows: b.ports!.map((_, i) => (2 * i - (n - 1)) * GRID) };
+}
+
 export function portsOf(b: Block): Port[] {
-  const s = SHAPES[b.type];
+  const s = shapeOf(b);
   const d = b.flip ? -1 : 1;
   const at = (x: number, y: number): Point => ({ x: b.x + d * x, y: b.y + y });
-  const side = BLOCK_DEFS[b.type].inputs.filter((n) => n.key !== s.below?.key);
+  const side = inputsOf(b).filter((n) => n.key !== s.below?.key);
   const ports: Port[] = side.map((n, i) => {
     const y = s.rows?.[i] ?? 0;
     return { block: b.id, input: n.key, tip: at(-(s.tip ?? s.w0), y), tail: at(-s.w0 - GRID, y), below: false };
@@ -48,7 +59,7 @@ export const findPort = (b: Block, input: string | null) => portsOf(b).find((p) 
 
 /** The symbol itself. */
 export function bodyBox(b: Block): Box {
-  const s = SHAPES[b.type];
+  const s = shapeOf(b);
   const [l, r] = b.flip ? [s.w1, s.w0] : [s.w0, s.w1];
   return { x0: b.x - l, y0: b.y - s.h, x1: b.x + r, y1: b.y + s.h };
 }
@@ -61,7 +72,7 @@ export const fitsInside = (text: string) => text.length <= 3;
 
 /** Every value the symbol does not show itself. */
 export function labelsOf(p: Patch, b: Block): Label[] {
-  const s = SHAPES[b.type];
+  const s = shapeOf(b);
   const w = b.switches;
   const num = (key: string) => formatNumber(b.numbers[key]!);
   const open = (key: string) => !cableInto(p, b.id, key);
@@ -69,12 +80,12 @@ export function labelsOf(p: Patch, b: Block): Label[] {
   const unit = b.type === 'smooth' ? ` ${w.unit}` : '';
 
   // Side inputs: name and number above the stub. Connected ones need no label, except Ramp's rate.
-  const side = BLOCK_DEFS[b.type].inputs.filter((n) => n.key !== s.below?.key);
+  const side = inputsOf(b).filter((n) => n.key !== s.below?.key);
   side.forEach((n, i) => {
     const y = (s.rows?.[i] ?? 0) - 11;
-    const x = -(b.type === 'out' ? 24 : s.w0 + 5); // clear of y[n]
+    const x = -(b.type === 'out' || b.type === 'gout' ? 24 : s.w0 + 5); // clear of y[n]
     if (b.type === 'ramp') out.push({ x, y, text: open('rate') ? `rate ${num('rate')} Hz` : 'rate Hz', align: 'right', tone: 'value' });
-    else if (open(n.key)) out.push({ x, y, text: b.type === 'compare' ? num(n.key) : `${n.label} ${num(n.key)}`, align: 'right', tone: 'value' });
+    else if (open(n.key)) out.push({ x, y, text: b.type === 'compare' || (b.type === 'group' && b.ports!.length > 1) ? num(n.key) : `${n.label} ${num(n.key)}`, align: 'right', tone: 'value' });
   });
 
   // The input from below, then the block's settings.
@@ -113,7 +124,7 @@ export function fullBox(p: Patch, b: Block): Box {
   for (const port of portsOf(b)) {
     box.x0 = Math.min(box.x0, port.tail.x); box.x1 = Math.max(box.x1, port.tail.x); box.y1 = Math.max(box.y1, port.tail.y);
   }
-  if (['in', 'out', 'noise', 'pot', 'toggle', 'curve'].includes(b.type)) box.y0 -= 24; // the name above
+  if (['in', 'out', 'gin', 'gout', 'noise', 'pot', 'toggle', 'curve'].includes(b.type)) box.y0 -= 24; // the name above
   for (const l of labelsOf(p, b)) {
     const w = l.text.length * CHAR;
     const left = l.align === 'center' ? -w / 2 : (l.align === 'left') !== b.flip ? 0 : -w;

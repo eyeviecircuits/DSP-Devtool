@@ -138,8 +138,8 @@ function tidy(points: Point[]): Point[] {
   return out;
 }
 
-/** Routes for every cable. With `moved`, only cables that block touches are routed again. */
-export function routeAll(p: Patch, before?: Map<number, Route>, moved?: number): Map<number, Route> {
+/** Routes for every cable. With `moved`, only cables those blocks touch are routed again. */
+export function routeAll(p: Patch, before?: Map<number, Route>, moved?: Set<number>): Map<number, Route> {
   const blocks = Object.values(p.blocks);
   const bodies = blocks.map(bodyBox);
   const full = blocks.map((b) => fullBox(p, b));
@@ -155,7 +155,7 @@ export function routeAll(p: Patch, before?: Map<number, Route>, moved?: number):
     const e = findPort(p.blocks[c.to]!, c.input);
     const old = before?.get(c.id);
     if (c.route && turnsFit(c.route, e.below)) keep(c, finish(s, e, c.route));
-    else if (old && moved !== undefined && c.from !== moved && c.to !== moved) keep(c, old);
+    else if (old && moved && !moved.has(c.from) && !moved.has(c.to)) keep(c, old);
     else todo.push(c);
   }
   for (const c of todo) {

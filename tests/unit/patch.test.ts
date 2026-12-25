@@ -107,7 +107,7 @@ test('bad files are refused with a reason', () => {
   const bad = (change: (f: any) => void) => { const f = structuredClone(good); change(f); return () => parsePatch(JSON.stringify(f)); };
   expect(() => parsePatch('nope')).toThrow('not JSON');
   expect(() => parsePatch('{}')).toThrow('not a DSP patcher');
-  expect(bad((f) => { f.version = 4; })).toThrow('newer');
+  expect(bad((f) => { f.version = 5; })).toThrow('newer');
   expect(bad((f) => { f.blocks[0].type = 'reverb'; })).toThrow('Unknown block');
   expect(bad((f) => { f.blocks[0].numbers.a = null; })).toThrow('has no a');
   expect(bad((f) => { f.cables[0].from = 9; })).toThrow("isn't there");

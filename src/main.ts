@@ -1,14 +1,29 @@
 import './style.css';
 import { BLOCK_DEFS, BLOCK_ORDER, DELAY_BUDGET, formatKB, newBlock } from './model/blocks';
-import { blockName, canAdd, emptyPatch, parsePatch, removeBlock, removeCable, serialize, totalDelayBytes } from './model/patch';
+import type { BlockType } from './model/blocks';
+import { steady } from './model/compile';
+import { flatten } from './model/flatten';
+import {
+  addCopy, bringIn, duplicateBlocks, expose, groupBlocks, makeSeparate, renameGroup, sameness, takeOut, ungroup,
+} from './model/groups';
+import type { Saved } from './model/groups';
+import { mutate } from './model/mutate';
+import type { MutateOptions } from './model/mutate';
+import { painted } from './model/paint';
+import {
+  blockName, canAdd, emptyPatch, fromFile, holds, parsePatch, portsOfGroup, removeBlock, removeCable, serialize, toFile, totalDelayBytes,
+} from './model/patch';
+import type { Patch } from './model/patch';
 import { Player } from './audio/player';
 import { describeWav, readWav } from './audio/wav';
 import type { Wav } from './audio/wav';
 import { Storage } from './storage';
 import { Store } from './store';
-import { PatchCanvas } from './ui/canvas';
-import type { View } from './ui/canvas';
+import { PatchCanvas, stampOf } from './ui/canvas';
+import type { Stamp, View } from './ui/canvas';
 import { CurveEditor } from './ui/curve-editor';
+import { Deck } from './ui/deck';
+import { Painter } from './ui/painter';
 import { Inspector, button, h } from './ui/inspector';
 import { bodyBox, portsOf } from './ui/geometry';
 import { drawSymbol, math } from './ui/symbols';
@@ -25,13 +40,16 @@ inspector.onShape = () => curveEditor.toggle(canvas.selection?.kind === 'block' 
 canvas.onSelect = (s) => {
   curveEditor.close();
   inspector.show(s);
+  $('deck').hidden = !$('panel').hidden;
 };
-canvas.scope = (id) => player.scope.get(id);
+/** A block's path in the copy being looked at. */
+const pathOf = (id: number) => [...store.path, id].join('/');
+canvas.scope = (id) => player.scope.get(player.heard.get(pathOf(id)) ?? -1);
 canvas.scopeHead = () => player.scopeHead;
 player.onScope = () => canvas.redraw();
 canvas.clearArea = () => ({
-  x0: 0, y0: $('toolbar').getBoundingClientRect().bottom, x1: innerWidth,
-  y1: ($('panel').hidden ? $('palette') : $('panel')).getBoundingClientRect().top,
+  x0: 0, y0: $($('crumbs').hidden ? 'toolbar' : 'crumbs').getBoundingClientRect().bottom, x1: innerWidth,
+  y1: $($('panel').hidden ? 'deck' : 'panel').getBoundingClientRect().top,
 });
 
 // --- Messages --------------------------------------------------------------
@@ -41,6 +59,29 @@ function message(text: string, action?: [string, () => void]) {
   if (action) box.append(button(...action));
   box.append(button('dismiss', () => box.remove()));
   $('messages').append(box);
+}
+
+/** Ask for a name at the top of the screen, where the iPad's keyboard doesn't cover it. */
+function ask(title: string, value: string, then: (name: string) => void) {
+  const box = $('ask');
+  const field = h('input', '');
+  field.type = 'text';
+  field.value = value;
+  field.maxLength = 24;
+  field.autocomplete = 'off';
+  field.spellcheck = false;
+  field.setAttribute('aria-label', title);
+  const done = (ok: boolean) => {
+    box.hidden = true;
+    box.replaceChildren();
+    scrollTo(0, 0);
+    if (ok && field.value.trim()) then(field.value.trim());
+  };
+  field.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); });
+  box.replaceChildren(h('div', 'caption', title), h('div', 'row', field, button('OK', () => done(true), 'on'), button('Cancel', () => done(false))));
+  box.hidden = false;
+  field.focus();
+  field.select();
 }
 
 // --- Toolbar ---------------------------------------------------------------
@@ -67,7 +108,7 @@ const undo = button('Undo', () => step('undo'));
 const redo = button('Redo', () => step('redo'));
 
 async function save() {
-  const patch = store.base;
+  const patch = store.whole;
   const file = new File([serialize(patch)], `${patch.name.replace(/[\\/:*?"<>|]/g, '-')}.json`, { type: 'application/json' });
   // On the iPad the share sheet offers "Save to Files". Laptops just download.
   if (navigator.maxTouchPoints > 0 && navigator.canShare?.({ files: [file] })) {
@@ -91,14 +132,16 @@ picker.addEventListener('change', async () => {
     const patch = parsePatch(await file.text());
     canvas.reset();
     canvas.select(null);
-    store.commit(patch);
+    store.go([]);
+    views.clear();
+    store.replace(patch);
     player.reset(); // a different patch: don't let old delay contents leak into it
     canvas.fit();
   } catch (e) { message(`Couldn't open ${file.name}: ${(e as Error).message}`); }
 });
 
 $('buttons').append(
-  button('New', () => { canvas.reset(); canvas.select(null); store.commit(emptyPatch()); }),
+  button('New', () => { canvas.reset(); canvas.select(null); store.go([]); views.clear(); store.replace(emptyPatch()); canvas.fit(); }),
   button('Open', () => picker.click()),
   button('Save', () => void save()),
   undo, redo,
@@ -131,6 +174,28 @@ wavPicker.addEventListener('change', async () => {
   } catch (e) { message(`Couldn't open ${file.name}: ${(e as Error).message}`); }
 });
 
+/** Put the engine's troubles on the blocks in view. Inside a closed group, on the group. */
+function showAlerts() {
+  canvas.alerts.clear();
+  const at = (id: number, text: string) => {
+    const path = (steady.pathOf(id) ?? '').split('/').map(Number);
+    if (store.path.every((k, i) => path[i] === k) && path.length > store.path.length) canvas.alerts.set(path[store.path.length]!, text);
+  };
+  for (const id of player.noMemory) at(id, 'no preview memory: outputs 0');
+  if (player.fault) at(player.fault, 'NaN or infinite');
+}
+
+/** The names from the outside in, such as "echo > Multiply #4". */
+function longName(path: number[]): string {
+  let { blocks } = store.whole;
+  return path.map((id) => {
+    const b = blocks[id];
+    if (!b) return `block #${id}`;
+    if (b.type === 'group') blocks = store.whole.groups[b.group!]!.blocks;
+    return blockName(b);
+  }).join(' > ');
+}
+
 let shownFault = 0;
 player.onChange = () => {
   play.textContent = player.playing ? 'Pause' : 'Play';
@@ -139,33 +204,36 @@ player.onChange = () => {
   if (player.peak) $('limiter').textContent = `LIMITING +${(20 * Math.log10(player.peak) + 1).toFixed(1)} dB`;
 
   const bad = player.fault;
-  canvas.alerts = new Map(player.noMemory.map((id) => [id, 'no preview memory: outputs 0']));
-  if (bad) canvas.alerts.set(bad, 'NaN or infinite');
+  showAlerts();
   canvas.redraw();
   if (bad === shownFault) return;
   shownFault = bad;
-  const b = store.patch.blocks[bad];
+  const path = (steady.pathOf(bad) ?? '').split('/').map(Number);
   $('fault').hidden = !bad;
   $('fault').replaceChildren(
-    h('span', '', `MUTED: ${b ? blockName(b) : `block #${bad}`} went to NaN or infinity.`),
-    button('Show', () => canvas.centre(bad)), button('Reset', () => player.reset()));
+    h('span', '', `MUTED: ${bad ? longName(path) : ''} went to NaN or infinity.`),
+    button('Show', () => { store.go(path.slice(0, -1)); canvas.centre(path.at(-1)!); }), button('Reset', () => player.reset()));
 };
 document.addEventListener('visibilitychange', () => { if (!document.hidden) player.returned(); });
 
 // --- Palette: tap to add, or drag onto the canvas ----------------------------
 
-const paletteButtons = BLOCK_ORDER.map((type) => {
+function paletteButton(label: string, stamp: () => Stamp | null, icon: () => HTMLCanvasElement) {
   let dragged = false;
-  const b = button(BLOCK_DEFS[type].title, () => { if (!dragged) { canvas.reset(); canvas.addAtCentre(type); } });
+  const b = button(label, () => {
+    const s = dragged ? null : stamp();
+    if (s) { canvas.reset(); canvas.addAtCentre(s); }
+  });
   b.addEventListener('pointerdown', (e) => {
     if (!e.isPrimary || e.button !== 0) return;
     dragged = false;
+    let held: Stamp | null = null;
     b.setPointerCapture(e.pointerId);
     const edge = $('palette').getBoundingClientRect().top;
     const move = (m: PointerEvent) => {
       if (m.pointerId !== e.pointerId) return;
-      if (Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) > 10) dragged = true;
-      canvas.setGhost(dragged && m.clientY < edge ? type : null, { x: m.clientX, y: m.clientY });
+      if (!dragged && Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) > 10) { dragged = true; held = stamp(); }
+      canvas.setGhost(dragged && m.clientY < edge ? held : null, { x: m.clientX, y: m.clientY });
     };
     const end = (u: PointerEvent) => {
       if (u.pointerId !== e.pointerId) return;
@@ -178,38 +246,183 @@ const paletteButtons = BLOCK_ORDER.map((type) => {
     b.addEventListener('pointerup', end);
     b.addEventListener('pointercancel', end);
   });
-  $('palette').append(b);
-  return [type, b] as const;
-});
+  b.prepend(icon());
+  return b;
+}
 
-/** Each palette button shows its block's symbol. */
+/** A palette button's picture: the bare symbol, with no numbers on it. */
+function symbolIcon(type: BlockType): HTMLCanvasElement {
+  const icon = document.createElement('canvas');
+  icon.width = 56 * devicePixelRatio;
+  icon.height = 36 * devicePixelRatio;
+  const ctx = icon.getContext('2d')!;
+  const sample = newBlock(0, type, 0, 0);
+  if (type === 'gin') sample.title = 'in';
+  const k = bodyBox(sample);
+  const small = ['in', 'out', 'gin', 'gout'].includes(type);
+  const scale = Math.min(0.72, 50 / (k.x1 - k.x0), 32 / (k.y1 - k.y0));
+  ctx.scale(devicePixelRatio, devicePixelRatio);
+  ctx.translate(28 - (k.x0 + k.x1) / 2 * scale, small ? 28 : 18);
+  ctx.scale(scale, scale);
+  ctx.beginPath(); ctx.rect(-100, small ? -40 : k.y0 - 2, 200, small ? 80 : k.y1 - k.y0 + 4); ctx.clip();
+  const wired = { ...emptyPatch(), cables: { 1: { id: 1, from: 0, to: 0, input: type === 'delay' ? 'time' : 'b', loopDelay: false } } };
+  ctx.fillStyle = canvas.colors.line;
+  ctx.textBaseline = 'middle';
+  if (type === 'delay') math(ctx, [['z', 'italic'], ['\u2212M', 'sup']], 0, 3, 34);
+  else if (type === 'compare') math(ctx, [['a', 'italic'], [' > '], ['b', 'italic']], 11, 0, 30);
+  else drawSymbol(ctx, wired, sample, canvas.colors, 1.6);
+  return icon;
+}
+
+function groupIcon(title: string): HTMLCanvasElement {
+  const icon = document.createElement('canvas');
+  icon.width = 56 * devicePixelRatio;
+  icon.height = 36 * devicePixelRatio;
+  const ctx = icon.getContext('2d')!;
+  ctx.scale(devicePixelRatio, devicePixelRatio);
+  ctx.strokeStyle = ctx.fillStyle = canvas.colors.line;
+  ctx.strokeRect(3.5, 7.5, 49, 22);
+  ctx.textBaseline = 'middle';
+  math(ctx, [[title.slice(0, 1), 'italic'], ['(z)']], 28, 19, 15);
+  return icon;
+}
+
+/** Put a copy of a saved group on the canvas. */
+function groupStamp(saved: Saved): Stamp | null {
+  const g = saved.groups[saved.group]!;
+  const there = bringIn(store.base, saved);
+  if (store.group && holds(there.patch.groups, there.group, store.group)) { message(`${g.name} can't go inside itself.`); return null; }
+  const ports = portsOfGroup(g);
+  const sample = { ...newBlock(0, 'group', 0, 0), group: there.group, title: g.name, ports, numbers: Object.fromEntries(ports.map((n) => [n.key, n.start])) };
+  return { sample, add: (p, x, y) => { const q = bringIn(p, saved); return addCopy(q.patch, q.group, x, y); } };
+}
+
+let library: Saved[] = [];
+let paletteButtons: (readonly [BlockType, HTMLButtonElement])[] = [];
 function drawPalette() {
-  for (const [type, b] of paletteButtons) {
-    b.querySelector('canvas')?.remove();
-    const icon = document.createElement('canvas');
-    icon.width = 56 * devicePixelRatio;
-    icon.height = 36 * devicePixelRatio;
-    const ctx = icon.getContext('2d')!;
-    const sample = newBlock(0, type, 0, 0);
-    const k = bodyBox(sample);
-    const small = type === 'in' || type === 'out';
-    const scale = Math.min(0.72, 50 / (k.x1 - k.x0), 32 / (k.y1 - k.y0));
-    ctx.scale(devicePixelRatio, devicePixelRatio);
-    ctx.translate(28 - (k.x0 + k.x1) / 2 * scale, small ? 28 : 18);
-    ctx.scale(scale, scale);
-    // The icon is the bare symbol: no numbers, and nothing above it.
-    ctx.beginPath(); ctx.rect(-100, small ? -40 : k.y0 - 2, 200, small ? 80 : k.y1 - k.y0 + 4); ctx.clip();
-    const wired = { ...emptyPatch(), cables: { 1: { id: 1, from: 0, to: 0, input: type === 'delay' ? 'time' : 'b', loopDelay: false } } };
-    ctx.fillStyle = canvas.colors.line;
-    ctx.textBaseline = 'middle';
-    if (type === 'delay') math(ctx, [['z', 'italic'], ['\u2212M', 'sup']], 0, 3, 34);
-    else if (type === 'compare') math(ctx, [['a', 'italic'], [' > '], ['b', 'italic']], 11, 0, 30);
-    else drawSymbol(ctx, wired, sample, canvas.colors, 1.6);
-    b.prepend(icon);
-  }
+  const inside = store.path.length > 0;
+  const types: BlockType[] = inside ? ['gin', 'gout', ...BLOCK_ORDER.filter((t) => t !== 'out')] : BLOCK_ORDER;
+  paletteButtons = types.map((type) => [type, paletteButton(BLOCK_DEFS[type].title, () => stampOf(type), () => symbolIcon(type))] as const);
+  $('palette').replaceChildren(...paletteButtons.map(([, b]) => b), ...library.map((s) => {
+    const { name: title } = s.groups[s.group]!;
+    const b = paletteButton(title, () => groupStamp(s), () => groupIcon(title));
+    b.classList.add('own');
+    return b;
+  }));
+  syncControls();
 }
 canvas.onColors = () => { drawPalette(); curveEditor.draw(); };
-drawPalette();
+
+// --- Groups --------------------------------------------------------------------
+
+const views = new Map<string, View>();
+let lastPath = '';
+store.onPath = () => {
+  views.set(lastPath, canvas.view);
+  lastPath = store.path.join('/');
+  canvas.reset();
+  canvas.select(null);
+  const crumbs = $('crumbs');
+  crumbs.hidden = !store.path.length;
+  let { blocks } = store.whole;
+  const steps = store.path.map((id, i) => {
+    const b = blocks[id]!;
+    blocks = store.whole.groups[b.group!]!.blocks;
+    return button(b.title!, () => store.go(store.path.slice(0, i + 1)), i === store.path.length - 1 ? 'here' : '');
+  });
+  crumbs.replaceChildren(button('\u2190 Back', () => store.go(store.path.slice(0, -1)), 'back'), button(store.whole.name, () => store.go([])), ...steps);
+  drawPalette();
+  showAlerts();
+  // Wait for the bars to settle before measuring what is free.
+  requestAnimationFrame(() => { const view = views.get(lastPath); if (view) canvas.setView(view); else canvas.fit(); });
+};
+canvas.onOpen = (id) => store.go([...store.path, id]);
+
+const saveLibrary = () => { store.storage?.saveExtra('library', library).catch((e) => message(`The library couldn't be saved: ${String(e)}`)); drawPalette(); };
+function saveGroup(p: Patch, group: number) {
+  const own = takeOut(p, group);
+  const { name: title } = own.groups[own.group]!;
+  // A group saved again under the same name replaces the old one.
+  library = [...library.filter((s) => s.groups[s.group]!.name !== title), own];
+  saveLibrary();
+}
+const inLibrary = (p: Patch, group: number) => { const now = sameness(takeOut(p, group)); return library.some((s) => sameness(s) === now); };
+
+function change(o: MutateOptions, only?: number[]) {
+  const { patch, changed } = mutate(store.base, o, only && new Set(only));
+  store.commit(patch);
+  canvas.light(changed);
+}
+
+inspector.actions = (id) => {
+  const p = store.base;
+  const b = p.blocks[id];
+  const copies = b?.type === 'group' ? [store.whole.blocks, ...Object.values(store.whole.groups).map((g) => g.blocks)]
+    .flatMap((k) => Object.values(k)).filter((k) => k.group === b.group).length : 0;
+  return {
+    paint: (block, input) => {
+      if (!player.playing) play.click(); // painting is done by ear
+      painter.open(block, input);
+    },
+    isPainted: (block, input) => !!painted(p, block, input),
+    expose: store.path.length && b?.type !== 'gout' ? (block, input) => { store.commit(expose(store.base, block, input)); canvas.select({ kind: 'block', id: block }); } : null,
+    group: (ids) => ask('Name this group', '', (title) => {
+      try {
+        const made = groupBlocks(store.base, ids, title);
+        for (const k of ids) steady.move(pathOf(k), pathOf(made.id) + `/${k}`); // delays keep what they hold
+        store.commit(made.patch);
+        saveGroup(store.whole, made.group);
+        canvas.select({ kind: 'block', id: made.id });
+      } catch (e) { message((e as Error).message); }
+    }),
+    duplicate: (ids) => {
+      const made = duplicateBlocks(store.base, ids);
+      store.commit(made.patch);
+      canvas.select(made.ids.length === 1 ? { kind: 'block', id: made.ids[0]! } : { kind: 'blocks', ids: made.ids });
+    },
+    mutate: (ids) => change(deck.options, ids),
+    remove: (ids) => store.commit(ids.reduce(removeBlock, store.base)),
+    open: (block) => store.go([...store.path, block]),
+    ungroup: (block) => {
+      const made = ungroup(store.base, block);
+      for (const [from, to] of made.became) steady.move(`${pathOf(block)}/${from}`, pathOf(to));
+      store.commit(made.patch);
+      canvas.select({ kind: 'blocks', ids: [...made.became.values()] });
+    },
+    rename: (block) => {
+      const k = store.base.blocks[block]!;
+      ask(k.type === 'group' ? 'Name this group' : 'Name this input', k.title!, (title) => {
+        if (k.type === 'group') { store.commit(renameGroup(store.base, k.group!, title)); return; }
+        store.commit({ ...store.base, blocks: { ...store.base.blocks, [block]: { ...k, title } } });
+      });
+    },
+    separate: copies > 1 ? (block) => store.commit(makeSeparate(store.base, block)) : null,
+    save: b?.type === 'group' && !inLibrary(store.whole, b.group!) ? (block) => { saveGroup(store.whole, store.base.blocks[block]!.group!); store.cancel(); inspector.show({ kind: 'block', id: block }); } : null,
+  };
+};
+
+// --- Painting ---------------------------------------------------------------------
+
+const painter = new Painter($('paint'), store, () => canvas.colors);
+painter.place = (id, input) => canvas.roomBelow(id, input);
+painter.onDone = (made) => { canvas.light(made); canvas.showAll(made); };
+
+// --- Snapshots --------------------------------------------------------------------
+
+let snapshots: unknown[] = [];
+const saveSnapshots = () => { store.storage?.saveExtra('snapshots', snapshots).catch((e) => message(`Snapshots couldn't be saved: ${String(e)}`)); deck.render(); };
+const current = () => { const now = JSON.stringify(toFile(store.whole)); return snapshots.findIndex((s) => JSON.stringify(s) === now); };
+
+const deck = new Deck($('deck'), store, {
+  snapshots: () => ({ count: snapshots.length, current: current() }),
+  keep: () => { if (current() < 0) { snapshots = [...snapshots, toFile(store.whole)]; saveSnapshots(); } },
+  recall: (i) => {
+    canvas.reset();
+    store.replace(fromFile(structuredClone(snapshots[i])));
+  },
+  forget: (i) => { snapshots = snapshots.filter((_, k) => k !== i); saveSnapshots(); },
+  mutate: (o) => change(o),
+});
 
 // --- Keyboard, for the laptop ------------------------------------------------
 
@@ -222,7 +435,7 @@ addEventListener('keydown', (e) => {
   else if (k === 'escape') canvas.select(null);
   else if ((k === 'delete' || k === 'backspace') && canvas.selection) {
     const s = canvas.selection;
-    store.commit((s.kind === 'block' ? removeBlock : removeCable)(store.base, s.id));
+    store.commit(s.kind === 'blocks' ? s.ids.reduce(removeBlock, store.base) : (s.kind === 'block' ? removeBlock : removeCable)(store.base, s.id));
   } else return;
   e.preventDefault();
 });
@@ -235,14 +448,14 @@ function status() {
   $('state').textContent = `${wavText} | ${autosave} | ${offline} | build ${__BUILD__}`;
 }
 function sync() {
-  const used = totalDelayBytes(store.patch);
+  const used = totalDelayBytes(flatten(store.whole).patch);
   const over = used > DELAY_BUDGET;
   $('memory').textContent = `delay memory ${formatKB(used)} of 512 KB, shared${over ? '. OVER: will not fit on the pedal' : ''}`;
   $('memory').classList.toggle('loud', over);
 }
 store.subscribe((e) => {
   sync();
-  try { player.setPatch(store.patch); } catch (err) { message((err as Error).message); }
+  try { player.setPatch(store.whole); } catch (err) { message((err as Error).message); }
   if (e === 'commit') syncControls();
 });
 function syncControls() {
@@ -250,6 +463,8 @@ function syncControls() {
   redo.disabled = !store.canRedo;
   if (document.activeElement !== name) name.value = store.patch.name;
   for (const [type, b] of paletteButtons) b.disabled = !canAdd(store.patch, type);
+  const empty = !Object.keys(store.patch.blocks).length;
+  $('hint').hidden = !empty;
 }
 
 let viewTimer = 0;
@@ -285,6 +500,10 @@ async function start() {
     } catch (e) { message(`The autosaved patch couldn't be read: ${(e as Error).message} A copy was kept.`); }
     const wav = await storage.loadWav().catch(() => null);
     if (wav) useWav(wav);
+    const kept = await storage.loadExtra('snapshots').catch(() => null);
+    if (Array.isArray(kept)) snapshots = kept.filter((k) => { try { fromFile(k); return true; } catch { return false; } });
+    const own = await storage.loadExtra('library').catch(() => null);
+    if (Array.isArray(own)) library = own as Saved[];
     if (mine) {
       store.storage = storage;
       autosave = 'autosave on';
@@ -298,9 +517,10 @@ async function start() {
   let view: View | null = null;
   try { view = JSON.parse(localStorage.getItem('view') ?? 'null') as View | null; } catch { /* use fit */ }
   if (view && [view.x, view.y, view.z].every(Number.isFinite) && view.z > 0) canvas.setView(view); else canvas.fit();
-  player.setPatch(store.patch);
+  player.setPatch(store.whole);
   sync();
-  syncControls();
+  drawPalette();
+  deck.render();
   status();
   document.body.dataset.ready = 'yes';
 }

@@ -301,6 +301,112 @@ test('every control is at least 44 pt', async ({ page }) => {
   }
 });
 
+test('groups: select, name, open, edit, reuse, undo', async ({ page }) => {
+  for (const t of ['In', 'Delay', 'Multiply', 'Out']) await add(page, t);
+  await place(page, { 1: [0, 0], 2: [10, 0], 3: [18, 0], 4: [28, 0] });
+  await finger.drag(await port(page, 1, null), await port(page, 2, 0));
+  await finger.drag(await port(page, 2, null), await port(page, 3, 0));
+  await finger.drag(await port(page, 3, null), await port(page, 4, 0));
+  const [a, b] = [await middle(page, 2), await middle(page, 3)];
+  await finger.drag({ x: a.x - 40, y: a.y - 90 }, { x: b.x + 30, y: b.y + 60 }); // a box around both
+  await page.getByRole('button', { name: 'Make group' }).tap();
+  await page.getByLabel('Name this group').fill('later');
+  await page.getByRole('button', { name: 'OK' }).tap();
+  let p = await patch(page);
+  expect(Object.values<any>(p.blocks).map((k) => k.type)).toEqual(['in', 'out', 'group']);
+  expect(p.blocks[5].ports.map((n: any) => n.label)).toEqual(['in']);
+
+  await page.locator('#panel').getByRole('button', { name: 'Open', exact: true }).tap();
+  await expect(page.locator('#crumbs')).toContainText('later');
+  expect(Object.values<any>((await patch(page)).blocks).map((k) => k.type)).toEqual(['delay', 'multiply', 'gin', 'gout']);
+  await page.waitForTimeout(100);
+  const d = await middle(page, 2);
+  await page.touchscreen.tap(d.x, d.y);
+  await page.getByRole('button', { name: 'Make input' }).tap(); // Delay time
+  await page.getByRole('button', { name: 'Back' }).tap();
+  p = await patch(page);
+  expect(p.blocks[5].ports.map((n: any) => n.label)).toEqual(['in', 'time']);
+
+  await page.locator('#palette').getByRole('button', { name: 'later' }).tap(); // from the library
+  p = await patch(page);
+  expect(Object.values<any>(p.blocks).filter((k) => k.type === 'group')).toHaveLength(2);
+  expect(Object.keys(p.groups)).toHaveLength(2); // the library still has it without the new input
+  await page.reload();
+  await page.waitForSelector('body[data-ready]');
+  await expect(page.locator('#palette').getByRole('button', { name: 'later' })).toBeVisible();
+  const undo = page.getByRole('button', { name: 'Undo' });
+  while (await undo.isEnabled()) await undo.tap();
+  expect(await patch(page)).toMatchObject({ blocks: {}, groups: {} });
+});
+
+test('snapshots and mutate', async ({ page }) => {
+  await add(page, 'Smooth');
+  await page.evaluate(() => { const { store } = (window as any).patcher; const p = structuredClone(store.patch); p.blocks[1].numbers.amount = 100; store.commit(p); });
+  const amount = async () => (await patch(page)).blocks[1].numbers.amount;
+  await page.getByRole('button', { name: 'Keep' }).tap();
+  const chip = page.locator('#deck .chip').first();
+  await expect(chip).toHaveClass(/on/);
+  await page.getByRole('button', { name: 'Mutate', exact: true }).tap();
+  expect(await amount()).not.toBe(100);
+  await expect(chip).not.toHaveClass(/on/);
+  await chip.tap();
+  expect(await amount()).toBe(100);
+  await page.getByRole('button', { name: 'Undo' }).tap(); // back to the mutation
+  expect(await amount()).not.toBe(100);
+  await page.reload();
+  await page.waitForSelector('body[data-ready]');
+  await chip.tap();
+  expect(await amount()).toBe(100);
+  await page.getByRole('button', { name: 'Forget' }).tap();
+  await expect(chip).toHaveCount(0);
+});
+
+test('two pots at once', async ({ page }) => {
+  await add(page, 'Pot');
+  await add(page, 'Pot');
+  const [a, b] = [(await page.getByLabel('pot 1').boundingBox())!, (await page.getByLabel('pot 2').boundingBox())!];
+  const at = (r: typeof a, k: number) => ({ x: r.x + r.width * k, y: r.y + 20 });
+  await finger.touch('touchStart', [at(a, 0.1)]);
+  await finger.touch('touchStart', [at(a, 0.1), at(b, 0.1)]);
+  await finger.touch('touchMove', [at(a, 0.75), at(b, 0.25)]);
+  await finger.touch('touchEnd', []);
+  const { pots } = await patch(page);
+  expect(pots[0]).toBeCloseTo(0.75, 1);
+  expect(pots[1]).toBeCloseTo(0.25, 1);
+});
+
+test('painting a control', async ({ page }) => {
+  await add(page, 'Delay');
+  await page.evaluate(() => { const { store } = (window as any).patcher; const p = structuredClone(store.patch); p.blocks[1].numbers.time = 1000; store.commit(p); });
+  await page.touchscreen.tap((await port(page, 1, 1)).x, (await port(page, 1, 1)).y); // the time input opens its number
+  await page.getByRole('button', { name: 'Paint', exact: true }).tap();
+  const s = (await page.locator('#paint canvas').boundingBox())!;
+  const [top, bottom] = [78, s.height - 24];
+  const y = (k: number) => bottom - (bottom - top) * k;
+  await finger.touch('touchStart', [{ x: 100, y: y(0.25) }]);
+  for (let i = 1; i <= 20; i++) { await finger.touch('touchMove', [{ x: 100 + i * 30, y: y(0.25 + i * 0.025) }]); await page.waitForTimeout(20); }
+  expect((await patch(page)).blocks[1].numbers.time).toBeCloseTo(1500, -1); // heard while drawing
+  await finger.touch('touchEnd', []);
+  const p = await patch(page);
+  const [curve, ramp] = [p.blocks[2], p.blocks[3]];
+  expect([curve.type, ramp.type]).toEqual(['curve', 'ramp']);
+  expect([curve.numbers.ymin, curve.numbers.ymax]).toEqual([0, 2000]);
+  expect(curve.shape.values[0]).toBeCloseTo(0.25, 2);
+  expect(curve.shape.values.at(-1)).toBeCloseTo(0.75, 2);
+  expect(ramp.numbers.rate).toBeGreaterThan(0.5);
+  expect(ramp.numbers.rate).toBeLessThan(2.5); // the stroke took about half a second or more
+  expect(p.blocks[1].numbers.time).toBe(1000);
+  await page.waitForTimeout(1100); // Chromium ignores a tap straight after a flick
+  await page.getByRole('button', { name: 'Paint again' }).tap();
+  await finger.drag({ x: 100, y: y(1) }, { x: 600, y: y(0) }, 10);
+  const q = await patch(page);
+  expect(Object.keys(q.blocks)).toHaveLength(3); // the same Ramp and Curve, repainted
+  expect(q.blocks[2].shape.values[0]).toBeCloseTo(1, 2);
+  await page.getByRole('button', { name: 'Undo' }).tap();
+  await page.getByRole('button', { name: 'Undo' }).tap();
+  expect(Object.keys((await patch(page)).blocks)).toHaveLength(1); // each stroke was one step
+});
+
 test('autosave survives closing, with undo history; files round-trip', async ({ page, context }) => {
   await add(page, 'Add');
   await add(page, 'Delay');
@@ -309,7 +415,7 @@ test('autosave survives closing, with undo history; files round-trip', async ({ 
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Save' }).tap();
   const file = await (await download).path();
-  expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ format: 'dsp-patcher', version: 3 });
+  expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ format: 'dsp-patcher', version: 4 });
   await page.close();
 
   const again = await context.newPage();

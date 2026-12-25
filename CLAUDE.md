@@ -7,7 +7,10 @@ except where "Answers" below settles something it left open.
 - Make no taste decisions. If the spec and the answers don't cover one, ask.
 - Never loosen a test to make it pass.
 
-**Current stage: 3 (every block has sound, Curve editor, live waveforms).**
+**Current stage: 4 (groups, snapshots, mutate, painting).**
+
+The owner's guiding wish: usable and inspiring, painting with sound. The textbook look serves that, not
+the other way round.
 
 ## Answers (settled by the owner)
 - New Delay: time 1, samples, no interpolation, float32, maximum 48,000 samples (187.5 KB).
@@ -24,6 +27,7 @@ except where "Answers" below settles something it left open.
   point shapes it is the edges of the drawing area.
 - Smooth-joined curve points never overshoot the points on either side.
 - Waveforms use one scale on every cable: 1.0 is always the same height.
+- Stage 4's decisions, mutate's amount included, were left to Claude. What was chosen is below.
 - Ask decisions as individual question boxes, each with a suggested answer.
 - Look: DSP textbook schematic. Symbols, right-angled cables, arrowheads, branch dots, and a small
   z^-1 on a cable that carries a loop's delay. Math symbols in italic serif, everything else monospace.
@@ -60,10 +64,26 @@ except where "Answers" below settles something it left open.
 
 - A block dropped on a cable turns to face the way the cable runs. A block already wired at its first
   input or its output only moves.
-- File version 3 added drawn and formula curves. In version 2, x and y became a symbol's centre, plus `flip` and an optional cable `route`. Version 1 is
+- File version 4 added groups. Version 3 added drawn and formula curves. In version 2, x and y became a symbol's centre, plus `flip` and an optional cable `route`. Version 1 is
   upgraded on open, autosaved undo history included.
 
+- Groups: contents are shared by all copies in a patch, each copy has its own input numbers and state.
+  "Make separate" gives a copy its own contents. A group has one output. Its inputs are Input blocks
+  inside it. Patches carry their groups; the library is on the device and keeps its own versions.
+- A loop outside a group is marked only if the group passes sound through within one sample.
+- Snapshots: any number, kept on the device, not in patch files. Returning to one is undoable.
+- Mutate at amount a (0 to 1): each number has chance a of being multiplied by 16^(a*r), r evenly spread
+  from -1 to 1, with a chance a/8 of flipping sign; a number at 0 moves by up to a. a/2 of the cables have
+  one end moved. Each curve has chance a of bending by up to a/2 of its height. At least one of each kind
+  switched on. Pots, unit switches and memory sizes are never touched. Out always keeps a cable.
+- Paint: a stroke on an input becomes a Ramp (rate = 1 / stroke time) and a drawn Curve. The range starts
+  at 0 to twice the present value, or 0 to 1.
+- The play strip shows whenever nothing is selected. One finger on empty canvas draws a selection box.
+
 ## Layout
+- `src/model/groups.ts` edits groups, `flatten.ts` removes them before running, `mutate.ts`, `paint.ts`.
+- `src/store.ts`: inside a group, `patch` and `base` are its contents; `whole` is the complete patch.
+- `src/ui/deck.ts` is the play strip, `painter.ts` the painting surface.
 - `dsp/primitives.h` holds each primitive once, for preview and export. `dsp/engine.c` runs a compiled patch.
 - `src/model/curve.ts` parses formulas and builds curve tables. `src/ui/curve-editor.ts` edits them.
 - `src/model/compile.ts` turns a patch into the engine's program. Its layout must match `engine_node` in `dsp/engine.h`.

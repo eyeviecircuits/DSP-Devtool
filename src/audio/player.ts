@@ -18,6 +18,8 @@ export class Player {
   playing = false;
   /** Block that produced NaN or infinity; 0 if none. */
   fault = 0;
+  /** Which running block is heard at each block's output, by path. */
+  heard = new Map<string, number>();
   /** Loudest sample while limiting; 0 when the limiter is idle. */
   peak = 0;
   noMemory: number[] = [];
@@ -111,7 +113,8 @@ export class Player {
 
   private sendPatch() {
     if (!this.node || !this.patch) return;
-    const { nodes, tables, ids, noMemory } = compilePatch(this.patch);
+    const { nodes, tables, ids, noMemory, heard } = compilePatch(this.patch);
+    this.heard = heard;
     // Moving a block changes nothing here.
     const key = `${new Uint32Array(nodes).join()} ${tableKey(this.patch)}`;
     if (key === this.sent) return;
@@ -146,7 +149,7 @@ const shapeIds = new WeakMap<object, number>();
 let shapeCount = 0;
 /** Changes whenever any curve's table would. Shapes are never edited in place, so identity is enough. */
 function tableKey(p: Patch): string {
-  return Object.values(p.blocks).filter((b) => b.shape).map((b) => {
+  return [p.blocks, ...Object.values(p.groups).map((g) => g.blocks)].flatMap((b) => Object.values(b)).filter((b) => b.shape).map((b) => {
     if (!shapeIds.has(b.shape!)) shapeIds.set(b.shape!, ++shapeCount);
     return `${shapeIds.get(b.shape!)} ${b.numbers.ymin} ${b.numbers.ymax} ${b.switches.join}`;
   }).join();

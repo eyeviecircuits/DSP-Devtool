@@ -1,6 +1,6 @@
 // Undo and redo. Each step stores only what changed, so depth is not limited.
 import type { Block } from './blocks';
-import type { Cable, Patch } from './patch';
+import type { Cable, Group, Patch } from './patch';
 
 type Change<T> = [id: number, before: T | null, after: T | null];
 type Pair<T> = [before: T, after: T];
@@ -11,6 +11,7 @@ export interface Delta {
   name?: Pair<string>;
   pots?: Pair<number[]>;
   toggles?: Pair<number[]>;
+  groups?: Change<Group>[]; // absent in history saved before groups
 }
 
 const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
@@ -31,7 +32,9 @@ export function diff(a: Patch, b: Patch): Delta | null {
   if (a.name !== b.name) d.name = [a.name, b.name];
   if (!same(a.pots, b.pots)) d.pots = [a.pots, b.pots];
   if (!same(a.toggles, b.toggles)) d.toggles = [a.toggles, b.toggles];
-  return d.blocks.length || d.cables.length || d.name || d.pots || d.toggles ? d : null;
+  const groups = diffRecords(a.groups, b.groups);
+  if (groups.length) d.groups = groups;
+  return d.groups || d.blocks.length || d.cables.length || d.name || d.pots || d.toggles ? d : null;
 }
 
 export function applyDelta(p: Patch, d: Delta, direction: 'undo' | 'redo'): Patch {
@@ -50,5 +53,6 @@ export function applyDelta(p: Patch, d: Delta, direction: 'undo' | 'redo'): Patc
     cables: patchRecord(p.cables, d.cables),
     pots: d.pots ? d.pots[pick]! : p.pots,
     toggles: d.toggles ? d.toggles[pick]! : p.toggles,
+    groups: d.groups ? patchRecord(p.groups, d.groups) : p.groups,
   };
 }

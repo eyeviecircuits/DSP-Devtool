@@ -95,6 +95,21 @@ export function drawSymbol(ctx: Ctx, p: Patch, b: Block, c: Colors, width: numbe
   switch (b.type) {
     case 'in': circle(0, 0, 5); ink(); math(ctx, [['x', 'italic'], ['['], ['n', 'italic'], [']']], x, y - 22, 20); break;
     case 'out': circle(0, 0, 5); ink(); math(ctx, [['y', 'italic'], ['['], ['n', 'italic'], [']']], x, y - 22, 20); break;
+    case 'gin': circle(0, 0, 5); ink(); math(ctx, [[b.title!, 'italic']], x, y - 21, 17); break;
+    case 'gout': circle(0, 0, 5); ink(); math(ctx, [['out', 'italic']], x, y - 21, 17); break;
+    case 'group': {
+      box();
+      ink();
+      const names = b.ports!.length > 1;
+      if (names) {
+        ctx.font = `11px ${MONO}`;
+        ctx.textAlign = b.flip ? 'right' : 'left';
+        for (const q of portsOf(b)) if (q.input) ctx.fillText(b.ports!.find((n) => n.key === q.input)!.label, q.tip.x + d * 7, q.tip.y);
+      }
+      const aside = names ? Math.max(...b.ports!.map((n) => n.label.length)) * 6.7 + 12 : 0;
+      math(ctx, [[b.title!, 'italic']], x + d * aside / 2, y, 18, k.x1 - k.x0 - aside - 12);
+      break;
+    }
     case 'delay': box(); ink(); math(ctx, delayRuns(p, b), x, y + 3, 23, 118); break;
     case 'add': circle(0, 0, 22); path([[-9, 0], [9, 0]]); path([[0, -9], [0, 9]]); break;
     case 'multiply':

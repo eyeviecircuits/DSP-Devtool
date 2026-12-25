@@ -2,13 +2,14 @@
 import { BLOCK_DEFS } from './blocks';
 import type { Block } from './blocks';
 import { MAX_TABLE, curveTable } from './curve';
-import { blocksOf, cableInto, cablesOf, sameSample } from './patch';
+import { IdBook, flatten } from './flatten';
+import { blocksOf, cableInto, cablesOf, sameSample, totalDelayBytes } from './patch';
 import type { Patch } from './patch';
 
 export const MAX_NODES = 1024;
 export const NODE_WORDS = 12;
 
-const TYPES: Record<Block['type'], number> = {
+const TYPES: Partial<Record<Block['type'], number>> = {
   in: 1, out: 2, delay: 3, add: 4, multiply: 5, curve: 6, smooth: 7, ramp: 8, noise: 9, compare: 10, hold: 11, pot: 12, toggle: 12,
 };
 const SILENT = 0;
@@ -20,6 +21,9 @@ export interface Program {
   tables: Float32Array<ArrayBuffer>;
   /** Curves whose tables didn't fit in the preview. */
   noMemory: number[];
+  /** Which running block is heard at each block's output, by path. See flatten.ts. */
+  heard: Map<string, number>;
+  delayBytes: number;
 }
 
 /** Evaluation order: every block after the ones it needs in the same sample. */
@@ -51,7 +55,10 @@ export function evaluationOrder(p: Patch): Block[] {
   return order;
 }
 
-export function compilePatch(p: Patch): Program {
+export const steady = new IdBook();
+
+export function compilePatch(whole: Patch, book = steady): Program {
+  const { patch: p, heard } = flatten(whole, book);
   const order = evaluationOrder(p);
   if (order.length > MAX_NODES) throw new Error(`The preview plays at most ${MAX_NODES} blocks.`);
   const index = new Map(order.map((b, i) => [b.id, i]));
@@ -66,7 +73,7 @@ export function compilePatch(p: Patch): Program {
     const at = i * NODE_WORDS;
     const option = (key: string) => BLOCK_DEFS[b.type].switches.find((s) => s.key === key)!.options.indexOf(b.switches[key]!);
     ints[at] = b.id;
-    ints[at + 1] = TYPES[b.type];
+    ints[at + 1] = TYPES[b.type]!;
     BLOCK_DEFS[b.type].inputs.forEach(({ key }, k) => {
       const cable = cableInto(p, b.id, key);
       const from = cable ? index.get(cable.from)! : 0;
@@ -100,5 +107,5 @@ export function compilePatch(p: Patch): Program {
   const all = new Float32Array(used);
   let to = 0;
   for (const t of tables) { all.set(t, to); to += t.length; }
-  return { nodes, ids: order.map((b) => b.id), tables: all, noMemory };
+  return { nodes, ids: order.map((b) => b.id), tables: all, noMemory, heard, delayBytes: totalDelayBytes(p) };
 }

@@ -4,7 +4,9 @@ import { FLOAT32_MAX, formatNumber } from './decimal';
 
 export type BlockType =
   | 'delay' | 'add' | 'multiply' | 'curve' | 'smooth' | 'ramp' | 'noise' | 'compare' | 'hold'
-  | 'in' | 'out' | 'pot' | 'toggle';
+  | 'in' | 'out' | 'pot' | 'toggle'
+  // A copy of a group, and the ends seen inside one.
+  | 'group' | 'gin' | 'gout';
 
 /** Drawn values and points are 0..1 within the block's x and y range. A formula gives y itself. */
 export type CurveShape =
@@ -24,7 +26,13 @@ export interface Block {
   numbers: Record<string, number>;
   switches: Record<string, string>;
   shape?: CurveShape;
+  /** group: which one this is a copy of. Its title and inputs are kept in step by settle() in groups.ts. */
+  group?: number;
+  title?: string; // group: its name; gin: the input's name
+  ports?: NumberDef[];
 }
+
+export const inputsOf = (b: Block): NumberDef[] => b.ports ?? BLOCK_DEFS[b.type].inputs;
 
 export interface NumberDef { key: string; label: string; start: number }
 export interface SwitchDef { key: string; label: string; options: string[]; start: string }
@@ -69,6 +77,9 @@ export const BLOCK_DEFS: Record<BlockType, BlockDef> = {
   hold: def('hold', 'Hold', [n('signal'), n('trigger')]),
   pot: def('pot', 'Pot', [], [], [s('index', count(8), '1', 'pot')]),
   toggle: def('toggle', 'Toggle', [], [], [s('index', count(4), '1', 'toggle')]),
+  group: def('group', 'Group', []),
+  gin: def('gin', 'Input', [], [n('start', 0, 'new copies start at')]),
+  gout: def('gout', 'Output', [n('signal')], [], [], false),
 };
 
 export const BLOCK_ORDER: BlockType[] = [

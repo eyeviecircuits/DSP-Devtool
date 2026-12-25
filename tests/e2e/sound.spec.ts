@@ -116,6 +116,7 @@ test('pots move the sound, and the cables show it', async ({ page }) => {
   await press(page, 'Play');
   await hear(page, 0);
   await page.evaluate(() => { const { store, canvas } = (window as any).patcher; canvas.select({ kind: 'block', id: 4 }); void store; });
+  await page.locator('.slider').scrollIntoViewIfNeeded();
   const s = (await page.locator('.slider').boundingBox())!;
   await page.touchscreen.tap(s.x + s.width - 0.5, s.y + 20);
   const pot = await page.evaluate(() => (window as any).patcher.store.patch.pots[0]);

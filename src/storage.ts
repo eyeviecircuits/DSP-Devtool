@@ -57,6 +57,15 @@ export class Storage {
   async loadWav(): Promise<Wav | null> {
     return (await result(this.db.transaction('state').objectStore('state').get('wav')) as Wav | undefined) ?? null;
   }
+  /** Snapshots and the group library, kept beside the patch. */
+  async loadExtra(key: 'snapshots' | 'library'): Promise<unknown> {
+    return result(this.db.transaction('state').objectStore('state').get(key));
+  }
+  saveExtra(key: 'snapshots' | 'library', value: unknown): Promise<void> {
+    const t = this.db.transaction('state', 'readwrite');
+    t.objectStore('state').put(value, key);
+    return done(t);
+  }
   saveWav(wav: Wav): Promise<void> {
     const t = this.db.transaction('state', 'readwrite');
     t.objectStore('state').put(wav, 'wav');

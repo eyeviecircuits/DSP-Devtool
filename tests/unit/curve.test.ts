@@ -45,13 +45,14 @@ test('smooth joins pass through every point and never beyond them', () => {
     const xs = [0, ...Array.from({ length: 4 }, () => 0.05 + 0.9 * rnd()).sort((a, b) => a - b), 1];
     const points = xs.map((x) => [x, rnd()] as [number, number]);
     const t = curveTable(curve({ kind: 'points', points }, { ymin: 0, size: 2001 }, { join: 'smooth' }));
+    let worst = 0; // furthest any value lies outside its two points
     t.forEach((v, i) => {
       const u = i / 2000;
       const k = Math.min(points.length - 2, Math.max(0, points.findIndex((p) => p[0] >= u) - 1));
       const [a, b] = [points[k]![1], points[k + 1]![1]];
-      expect(v).toBeGreaterThanOrEqual(Math.min(a, b) - 1e-6);
-      expect(v).toBeLessThanOrEqual(Math.max(a, b) + 1e-6);
+      worst = Math.max(worst, Math.min(a, b) - v, v - Math.max(a, b));
     });
+    expect(worst).toBeLessThanOrEqual(1e-6);
     expect(t[0]).toBeCloseTo(points[0]![1], 6);
     expect(t[2000]).toBeCloseTo(points[5]![1], 6);
   }

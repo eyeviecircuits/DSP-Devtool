@@ -1,5 +1,5 @@
 // The bar for the selected block or cable: every number, switch and limit.
-import { BLOCK_DEFS, delayBytes, formatKB, isWarning, limitNotes, numberProblem } from '../model/blocks';
+import { BLOCK_DEFS, inputsOf, delayBytes, formatKB, isWarning, limitNotes, numberProblem } from '../model/blocks';
 import type { Block, BlockType, NumberDef } from '../model/blocks';
 import { digitAt, formatNumber, leadingPlace, parseNumber, stepAtPlace } from '../model/decimal';
 import { blockName, cableInto, flipBlock, removeBlock, removeCable, setRoute, setNumber, setPot, setSwitch, setToggle } from '../model/patch';
@@ -10,7 +10,7 @@ import type { Selection } from './canvas';
 const COLUMNS = 7;
 /** The number whose digits show as soon as a block is selected. */
 const FIRST: Partial<Record<BlockType, string>> = {
-  delay: 'time', add: 'b', multiply: 'b', smooth: 'amount', ramp: 'rate', noise: 'seed', compare: 'b', pot: 'position',
+  delay: 'time', add: 'b', multiply: 'b', smooth: 'amount', ramp: 'rate', noise: 'seed', compare: 'b', pot: 'position', gin: 'start',
 };
 const DRAG_STEP = 16; // points of finger travel per digit step
 
@@ -26,6 +26,22 @@ export function button(text: string, onTap: () => void, cls = ''): HTMLButtonEle
   b.type = 'button';
   b.addEventListener('click', onTap);
   return b;
+}
+
+/** Things the bar can ask for that reach beyond one block. */
+export interface BarActions {
+  paint: (id: number, input: string) => void;
+  isPainted: (id: number, input: string) => boolean;
+  expose: ((id: number, input: string) => void) | null; // only inside a group
+  group: (ids: number[]) => void;
+  duplicate: (ids: number[]) => void;
+  mutate: (ids: number[]) => void;
+  remove: (ids: number[]) => void;
+  open: (id: number) => void;
+  ungroup: (id: number) => void;
+  rename: (id: number) => void;
+  separate: ((id: number) => void) | null; // only if there are other copies
+  save: ((id: number) => void) | null; // only if the library doesn't have it as it is
 }
 
 /** A number the editor can change: a block's own, or a pot position. */
@@ -47,6 +63,7 @@ export class Inspector {
 
   /** Opens or closes the shape editor of the selected Curve. */
   onShape: () => void = () => {};
+  actions: (id: number) => BarActions = () => { throw new Error('not connected'); };
 
   constructor(private el: HTMLElement, private pad: HTMLElement, private store: Store, private close: () => void) {
     store.subscribe((e) => (e === 'commit' ? this.render() : this.refresh?.()));
@@ -59,7 +76,8 @@ export class Inspector {
     this.editing = null;
     this.keypad = false;
     const b = this.block();
-    if (b && FIRST[b.type] && !cableInto(this.store.patch, b.id, FIRST[b.type]!)) this.edit(FIRST[b.type]!);
+    const first = (s?.kind === 'block' && s.edit) || (b?.type === 'group' ? b.ports!.find((n) => !cableInto(this.store.patch, b.id, n.key))?.key : b && FIRST[b.type]);
+    if (b && first && !cableInto(this.store.patch, b.id, first)) this.edit(first);
     this.el.scrollLeft = 0;
     this.render();
   }
@@ -108,13 +126,15 @@ export class Inspector {
     this.refresh = null;
     const s = this.selection;
     const p = this.store.patch;
-    const gone = !s || (s.kind === 'block' ? !p.blocks[s.id] : !p.cables[s.id]);
+    const gone = !s || (s.kind === 'block' ? !p.blocks[s.id] : s.kind === 'blocks' ? !s.ids.every((id) => p.blocks[id]) : !p.cables[s.id]);
     this.el.hidden = gone;
     const scroll = this.el.scrollLeft;
     this.el.replaceChildren();
     this.pad.hidden = gone || !this.keypad || !this.editing;
     if (gone) { if (s) { this.selection = null; this.typed = null; this.editing = null; this.close(); } return; }
-    if (s.kind === 'cable') this.renderCable(p, s.id); else this.renderBlock(p, p.blocks[s.id]!);
+    if (s.kind === 'cable') this.renderCable(p, s.id);
+    else if (s.kind === 'blocks') this.renderMany(s.ids);
+    else this.renderBlock(p, p.blocks[s.id]!);
     this.el.scrollLeft = scroll;
     this.placePad();
   }
@@ -138,14 +158,32 @@ export class Inspector {
       ['Drag any part of a cable to move it.']);
   }
 
+  private renderMany(ids: number[]) {
+    const act = this.actions(0);
+    this.head(`${ids.length} blocks`,
+      button('Make group', () => act.group(ids), 'strong'),
+      button('Duplicate', () => act.duplicate(ids)),
+      button('Mutate these', () => act.mutate(ids)),
+      button('Delete blocks', () => act.remove(ids), 'delete'));
+    this.notes(['Drag any of them to move them all.']);
+  }
+
   private renderBlock(p: Patch, b: Block) {
     const d = BLOCK_DEFS[b.type];
+    const act = this.actions(b.id);
     this.head(blockName(b),
       button('Flip', () => { this.flush(); this.store.commit(flipBlock(this.store.base, b.id)); }),
+      ...(b.type === 'out' || b.type === 'gout' ? [] : [button('Duplicate', () => { this.flush(); act.duplicate([b.id]); })]),
       button('Delete block', () => { this.typed = null; this.store.commit(removeBlock(this.store.base, b.id)); }, 'delete'));
+    if (b.type === 'group') {
+      this.group('group', button('Open', () => act.open(b.id), 'strong'), button('Rename', () => act.rename(b.id)), button('Ungroup', () => act.ungroup(b.id)),
+        ...(act.separate ? [button('Make separate', () => act.separate!(b.id))] : []),
+        ...(act.save ? [button('Save to library', () => act.save!(b.id))] : []));
+    }
+    if (b.type === 'gin') this.group('name', button(b.title!, () => act.rename(b.id), 'plain'));
     if (b.type === 'curve') this.group('shape', button('Edit shape', () => this.onShape()));
     // The main number and the switches first. Other inputs, often plugged in, come last.
-    const numbers = [...d.inputs, ...d.numbers.filter((n) => n.key === FIRST[b.type]), ...(b.type === 'pot' ? [{ key: 'position', label: 'position', start: 0 }] : [])];
+    const numbers = [...inputsOf(b), ...d.numbers.filter((n) => n.key === FIRST[b.type]), ...(b.type === 'pot' ? [{ key: 'position', label: 'position', start: 0 }] : [])];
     numbers.sort((x, y) => Number(y.key === FIRST[b.type]) - Number(x.key === FIRST[b.type]));
     const main = numbers[0]?.key === FIRST[b.type] ? numbers.shift() : undefined;
     if (main) this.numberField(p, b, main, cableInto(p, b.id, main.key)?.id ?? null);
@@ -202,6 +240,12 @@ export class Inspector {
     });
     const kids: HTMLElement[] = [value];
     if (active) kids.push(this.digits(f, value));
+    const act = this.actions(b.id);
+    if (inputsOf(b).some((k) => k.key === n.key) && (active || cable !== null)) {
+      const again = cable !== null && act.isPainted(b.id, n.key);
+      if (cable === null || again) kids.push(button(again ? 'Paint again' : 'Paint', () => { this.flush(); act.paint(b.id, n.key); }, 'paint'));
+      if (cable === null && act.expose) kids.push(button('Make input', () => { this.flush(); act.expose!(b.id, n.key); }));
+    }
     if (cable !== null) kids.push(button('Unplug', () => { this.flush(); this.store.commit(removeCable(this.store.base, cable)); }));
     const from = cable === null ? '' : ` < ${blockName(p.blocks[p.cables[cable]!.from]!)}, unplugged value:`;
     this.group(n.label + from, ...kids);

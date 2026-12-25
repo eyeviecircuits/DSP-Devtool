@@ -22,9 +22,13 @@ const WAVE_MAX = 22; // louder signals are cut off here on screen, one grid step
 const ONTO = 16; // how close a block's centre must be to a cable to join it, in canvas units
 
 export interface View { x: number; y: number; z: number }
-export type Selection = { kind: 'block'; id: number; } | { kind: 'cable'; id: number } | null;
+export type Selection = { kind: 'block'; id: number; edit?: string } | { kind: 'blocks'; ids: number[] } | { kind: 'cable'; id: number } | null;
 
-type Hit = { kind: 'port'; port: Port } | { kind: 'block'; id: number } | { kind: 'cable'; id: number; segment: number } | { kind: 'none' };
+type Hit = { kind: 'port'; port: Port } | { kind: 'block'; id: number } | { kind: 'cable'; id: number; segment: number; distance: number } | { kind: 'none' };
+
+/** Something the palette can place: a plain block, or a copy of a saved group. */
+export interface Stamp { sample: Block; add: (p: Patch, x: number, y: number) => { patch: Patch; id: number } }
+export const stampOf = (type: BlockType): Stamp => ({ sample: newBlock(0, type, 0, 0), add: (p, x, y) => addBlock(p, type, x, y) });
 
 /** A cable that a dragged block would join, and which way that part of it runs. */
 type Splice = { cable: number; left: boolean };
@@ -32,7 +36,8 @@ type Splice = { cable: number; left: boolean };
 type Gesture =
   | { kind: 'idle' }
   | { kind: 'press'; id: number; at: Point; hit: Hit }
-  | { kind: 'move'; id: number; at: Point; block: Block }
+  | { kind: 'move'; id: number; at: Point; block: Block; others: Block[] }
+  | { kind: 'box'; id: number; from: Point; to: Point }
   | { kind: 'segment'; id: number; cable: number; turns: number[]; segment: number }
   | { kind: 'cable'; id: number; to: Point; source: Port; base: Patch; target: Port | null }
   | { kind: 'pinch'; a: number; b: number; mid: Point; dist: number; view: View }
@@ -45,6 +50,9 @@ export class PatchCanvas {
   drawMs = 0;
   /** Trouble the engine reported, by block id. */
   alerts = new Map<number, string>();
+  /** A group was tapped again: look inside. */
+  onOpen: (id: number) => void = () => {};
+  private glow = new Map<number, number>(); // blocks lit up after a change, and when
   onSelect: (s: Selection) => void = () => {};
   onViewChange: () => void = () => {};
   /** Screen area not covered by panels. */
@@ -54,7 +62,7 @@ export class PatchCanvas {
   private pointers = new Map<number, Point & { type: string }>();
   private gesture: Gesture = { kind: 'idle' };
   private armed: Port | null = null; // tapped port waiting for its partner
-  private ghost: { type: BlockType; at: Point } | null = null;
+  private ghost: { stamp: Stamp; at: Point } | null = null;
   private splice: Splice | null = null;
   private routes = new Map<number, Route>();
   private routed = '';
@@ -72,7 +80,7 @@ export class PatchCanvas {
       // If the patch changed under a gesture (undo, delete), that gesture no longer applies.
       if (e === 'commit' && ['press', 'move', 'cable', 'segment'].includes(this.gesture.kind)) this.gesture = { kind: 'spent' };
       if (this.armed && !store.patch.blocks[this.armed.block]) this.armed = null;
-      this.route(e === 'preview' && this.gesture.kind === 'move' ? this.gesture.block.id : undefined);
+      this.route(e === 'preview' && this.gesture.kind === 'move' ? new Set([this.gesture.block, ...this.gesture.others].map((b) => b.id)) : undefined);
       this.redraw();
     });
     el.addEventListener('pointerdown', (e) => this.down(e));
@@ -120,6 +128,28 @@ export class PatchCanvas {
     this.setView({ x: (a.x0 + a.x1) / 2 - b.x * z, y: (a.y0 + a.y1) / 2 - b.y * z, z });
   }
 
+  /** A free place for a Curve and the Ramp to its left, below one of a block's inputs. */
+  roomBelow(id: number, input: string): Point {
+    const p = this.store.base;
+    const { tail } = findPort(p.blocks[id]!, input);
+    const others = blocksOf(p).map((b) => fullBox(p, b));
+    for (let step = 0; ; step++) {
+      const at = { x: snap(tail.x - 5 * GRID), y: snap(tail.y + 5 * GRID) + step * 2 * GRID };
+      const box = { x0: at.x - 14 * GRID, x1: at.x + 5 * GRID, y0: at.y - 3 * GRID, y1: at.y + 5 * GRID };
+      if (others.every((o) => box.x1 <= o.x0 || box.x0 >= o.x1 || box.y1 <= o.y0 || box.y0 >= o.y1)) return at;
+    }
+  }
+
+  /** Show the whole patch if any of these blocks is out of sight. */
+  showAll(ids: number[]) {
+    const a = this.clearArea();
+    const hidden = ids.some((id) => {
+      const s = this.toScreen(this.store.patch.blocks[id]!);
+      return s.x < a.x0 + 60 || s.x > a.x1 - 60 || s.y < a.y0 + 40 || s.y > a.y1 - 60;
+    });
+    if (hidden) this.fit();
+  }
+
   /** Slide a block out from under the bar if it covers it. */
   reveal(id: number) {
     const b = this.store.patch.blocks[id];
@@ -148,10 +178,10 @@ export class PatchCanvas {
   // --- Adding blocks ------------------------------------------------------
 
   /** Add near the middle of the visible area, in the first free spot. */
-  addAtCentre(type: BlockType) {
+  addAtCentre(stamp: Stamp) {
     const area = this.clearArea();
     const mid = this.toWorld({ x: (area.x0 + area.x1) / 2, y: (area.y0 + area.y1) / 2 });
-    const { patch, id } = addBlock(this.store.base, type, snap(mid.x), snap(mid.y));
+    const { patch, id } = stamp.add(this.store.base, snap(mid.x), snap(mid.y));
     const { x: x0, y: y0 } = patch.blocks[id]!;
     const box = fullBox(patch, patch.blocks[id]!);
     const others = blocksOf(this.store.base).map((b) => fullBox(this.store.base, b));
@@ -168,20 +198,20 @@ export class PatchCanvas {
     }
   }
 
-  setGhost(type: BlockType | null, at: Point = { x: 0, y: 0 }) {
-    this.ghost = type ? { type, at } : null;
+  setGhost(stamp: Stamp | null, at: Point = { x: 0, y: 0 }) {
+    this.ghost = stamp ? { stamp, at } : null;
     const w = this.toWorld(at);
-    this.splice = type ? this.findSplice(newBlock(0, type, w.x, w.y)) : null;
+    this.splice = stamp ? this.findSplice({ ...stamp.sample, x: w.x, y: w.y }) : null;
     this.redraw();
   }
 
   dropGhost() {
     if (!this.ghost) return;
-    const { type, at } = this.ghost;
+    const { stamp, at } = this.ghost;
     const { splice } = this;
     this.ghost = this.splice = null;
     const w = this.toWorld(at);
-    const { patch, id } = addBlock(this.store.base, type, snap(w.x), snap(w.y));
+    const { patch, id } = stamp.add(this.store.base, snap(w.x), snap(w.y));
     this.store.commit(this.joinCable(patch, id, splice));
   }
 
@@ -215,10 +245,10 @@ export class PatchCanvas {
   // --- Cable paths ----------------------------------------------------------
 
   /** Work out cable paths again if anything they depend on changed. */
-  private route(moved?: number) {
+  private route(moved?: Set<number>) {
     const p = this.store.patch;
-    const key = JSON.stringify([Object.values(p.blocks).map((b) => [b.id, b.type, b.x, b.y, b.flip]),
-      cablesOf(p).map((c) => [c.id, c.from, c.to, c.input, c.route]), moved]);
+    const key = JSON.stringify([Object.values(p.blocks).map((b) => [b.id, b.type, b.x, b.y, b.flip, b.title, b.ports]),
+      cablesOf(p).map((c) => [c.id, c.from, c.to, c.input, c.route]), moved && [...moved]]);
     if (key === this.routed) return;
     this.routed = key;
     this.routes = routeAll(p, this.routes, moved);
@@ -266,7 +296,7 @@ export class PatchCanvas {
       const r = this.routes.get(c.id);
       if (!r) continue;
       const { segment, distance } = nearestSegment(p, c, r, this.toWorld(at));
-      if (distance < near) { near = distance; found = { kind: 'cable', id: c.id, segment }; }
+      if (distance < near) { near = distance; found = { kind: 'cable', id: c.id, segment, distance: distance * this.view.z }; }
     }
     if (found) return found;
     const close = this.blockAt(at, TOUCH);
@@ -344,9 +374,12 @@ export class PatchCanvas {
     }
     if (g.kind === 'move' && g.id === e.pointerId) {
       const { z } = this.view;
-      this.store.preview(moveBlock(this.store.base, g.block.id,
-        snap(g.block.x + (at.x - g.at.x) / z), snap(g.block.y + (at.y - g.at.y) / z)));
-      this.splice = this.findSplice(this.store.patch.blocks[g.block.id]!);
+      const [x, y] = [snap(g.block.x + (at.x - g.at.x) / z), snap(g.block.y + (at.y - g.at.y) / z)];
+      this.store.preview([g.block, ...g.others].reduce((p, b) => moveBlock(p, b.id, b.x + x - g.block.x, b.y + y - g.block.y), this.store.base));
+      this.splice = g.others.length ? null : this.findSplice(this.store.patch.blocks[g.block.id]!);
+    } else if (g.kind === 'box' && g.id === e.pointerId) {
+      g.to = this.toWorld(at);
+      this.redraw();
     } else if (g.kind === 'segment' && g.id === e.pointerId) {
       const p = this.store.base;
       this.store.preview(setRoute(p, g.cable, moveSegment(p, p.cables[g.cable]!, g.turns, g.segment, this.toWorld(at))));
@@ -359,9 +392,14 @@ export class PatchCanvas {
 
   private startDrag(at: Point, hit: Hit, id: number): Gesture {
     this.armed = null;
-    if (hit.kind === 'block') return { kind: 'move', id, at, block: this.store.base.blocks[hit.id]! };
-    if (hit.kind === 'cable') return { kind: 'segment', id, cable: hit.id, turns: this.routes.get(hit.id)!.turns, segment: hit.segment };
-    if (hit.kind !== 'port') return { kind: 'spent' };
+    if (hit.kind === 'block') {
+      const s = this.selection;
+      const others = s?.kind === 'blocks' && s.ids.includes(hit.id) ? s.ids.filter((k) => k !== hit.id).map((k) => this.store.base.blocks[k]!) : [];
+      return { kind: 'move', id, at, block: this.store.base.blocks[hit.id]!, others };
+    }
+    // Near a cable but not on it, a drag is more likely meant to select.
+    if (hit.kind === 'cable' && hit.distance <= TOUCH / 2) return { kind: 'segment', id, cable: hit.id, turns: this.routes.get(hit.id)!.turns, segment: hit.segment };
+    if (hit.kind !== 'port') { const from = this.toWorld(at); return { kind: 'box', id, from, to: from }; }
     // Dragging a connected input picks up the end of its cable.
     const p = this.store.base;
     const held = hit.port.input !== null ? cableInto(p, hit.port.block, hit.port.input) : undefined;
@@ -380,8 +418,17 @@ export class PatchCanvas {
       this.splice = null;
       this.store.commit(this.joinCable(this.store.patch, g.block.id, splice));
     } else if (g.kind === 'segment') this.store.commit(this.store.patch);
+    else if (g.kind === 'box') this.pickInside(g.from, g.to);
     else if (g.kind === 'cable') this.store.commit(g.target ? join(g.base, g.source, g.target) : g.base);
     this.redraw();
+  }
+
+  private pickInside(a: Point, b: Point) {
+    const ids = blocksOf(this.store.patch).filter((k) => {
+      const box = bodyBox(k);
+      return box.x1 > Math.min(a.x, b.x) && box.x0 < Math.max(a.x, b.x) && box.y1 > Math.min(a.y, b.y) && box.y0 < Math.max(a.y, b.y);
+    }).map((k) => k.id);
+    this.select(!ids.length ? null : ids.length === 1 ? { kind: 'block', id: ids[0]! } : { kind: 'blocks', ids });
   }
 
   private cancelPointer(e: PointerEvent) {
@@ -408,11 +455,17 @@ export class PatchCanvas {
         this.store.commit(join(this.store.base, a, hit.port));
       } else {
         this.armed = a && a.block === hit.port.block && a.input === hit.port.input ? null : hit.port;
+        // An open input also opens its number, ready to set or paint.
+        if (this.armed?.input && !cableInto(this.store.patch, hit.port.block, this.armed.input)) this.select({ kind: 'block', id: hit.port.block, edit: this.armed.input });
       }
       return;
     }
     this.armed = null;
-    if (hit.kind === 'block') this.select({ kind: 'block', id: hit.id });
+    if (hit.kind === 'block') {
+      const again = this.selection?.kind === 'block' && this.selection.id === hit.id;
+      if (again && this.store.patch.blocks[hit.id]!.type === 'group') this.onOpen(hit.id);
+      else this.select({ kind: 'block', id: hit.id });
+    }
     else this.select(hit.kind === 'cable' ? { kind: 'cable', id: hit.id } : null);
   }
 
@@ -420,6 +473,12 @@ export class PatchCanvas {
     this.selection = s;
     this.onSelect(s);
     if (s?.kind === 'block') this.reveal(s.id);
+    this.redraw();
+  }
+
+  /** Light blocks up for a moment, to show what just changed. */
+  light(ids: number[]) {
+    for (const id of ids) this.glow.set(id, performance.now());
     this.redraw();
   }
 
@@ -515,7 +574,9 @@ export class PatchCanvas {
     const used = (q: Port) => plugged.has(q.input === null ? `${q.block}` : `${q.block} ${q.input}`);
     for (const b of blocksOf(p)) {
       if (b.x > br.x + 200 || b.x < tl.x - 200 || b.y > br.y + 100 || b.y < tl.y - 120) continue;
-      const picked = this.selection?.kind === 'block' && this.selection.id === b.id;
+      const s = this.selection;
+      const picked = s?.kind === 'block' ? s.id === b.id : s?.kind === 'blocks' && s.ids.includes(b.id);
+      this.drawGlow(b);
       drawExtras(ctx, p, b, c, thin, used, v.z >= 0.35);
       drawSymbol(ctx, p, b, c, picked ? thin * 1.9 : thin, picked || this.alerts.has(b.id) ? c.accent : c.line);
       const alert = this.alerts.get(b.id);
@@ -524,6 +585,10 @@ export class PatchCanvas {
 
     ctx.strokeStyle = c.accent;
     ctx.lineWidth = 2 * px;
+    if (g.kind === 'box') {
+      ctx.lineWidth = px;
+      ctx.strokeRect(g.from.x, g.from.y, g.to.x - g.from.x, g.to.y - g.from.y);
+    }
     if (g.kind === 'cable') {
       const end = g.target?.tail ?? this.toWorld(g.to);
       const from = g.source.tail;
@@ -546,7 +611,7 @@ export class PatchCanvas {
     if (g.kind === 'press' && g.hit.kind === 'port') this.ring(g.hit.port.tail, 14 * px);
     if (this.ghost) {
       const at = this.toWorld(this.ghost.at);
-      const b = newBlock(0, this.ghost.type, snap(at.x), snap(at.y));
+      const b = { ...this.ghost.stamp.sample, x: snap(at.x), y: snap(at.y) };
       if (this.splice) b.flip = this.splice.left;
       drawSymbol(ctx, p, b, c, thin, c.accent);
     }
@@ -607,6 +672,19 @@ export class PatchCanvas {
         start += len;
       }
     }
+  }
+
+  private drawGlow(b: Block) {
+    const since = this.glow.get(b.id);
+    if (since === undefined) return;
+    const left = 1 - (performance.now() - since) / 900;
+    if (left <= 0) { this.glow.delete(b.id); return; }
+    const k = bodyBox(b);
+    this.ctx.globalAlpha = left * 0.45;
+    this.ctx.fillStyle = this.colors.accent;
+    this.ctx.fillRect(k.x0 - 12, k.y0 - 12, k.x1 - k.x0 + 24, k.y1 - k.y0 + 24);
+    this.ctx.globalAlpha = 1;
+    this.redraw();
   }
 
   /** The one-sample delay a loop's closing cable carries, as a small box on its longest run. */
