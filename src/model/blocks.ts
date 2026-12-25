@@ -111,6 +111,9 @@ export function numberProblem(b: Block, key: string, v: number): string | null {
 const SOUNDING: BlockType[] = ['in', 'out', 'delay', 'add', 'multiply'];
 export const NO_SOUND = 'no sound until Stage 3';
 
+/** Notes that must stand out, and that the block itself always shows. */
+export const isWarning = (note: string) => note === NO_SOUND || /^(CLIPS|held)/.test(note);
+
 /** Real limits and units, shown on the block and in the inspector. */
 export function limitNotes(b: Block, timeConnected: boolean): string[] {
   return SOUNDING.includes(b.type) ? unitNotes(b, timeConnected) : [NO_SOUND, ...unitNotes(b, timeConnected)];

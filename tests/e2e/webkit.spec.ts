@@ -9,7 +9,7 @@ test('place, connect and reopen', async ({ page }) => {
   const [a, b] = await page.evaluate(() => {
     const { store, canvas } = (window as any).patcher;
     const { 1: n, 2: m } = store.patch.blocks;
-    return [canvas.toScreen({ x: n.x + 208, y: n.y + 22 }), canvas.toScreen({ x: m.x, y: m.y + 66 })];
+    return [canvas.toScreen({ x: n.x + 160, y: n.y + 14 }), canvas.toScreen({ x: m.x, y: m.y + 36 })];
   });
   await page.mouse.move(a.x, a.y);
   await page.mouse.down();

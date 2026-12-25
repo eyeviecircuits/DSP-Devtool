@@ -21,6 +21,8 @@ except where "Answers" below settles something it left open.
 - Numbers: keypad, plus dragging a digit up and down to change that decimal place.
 - Limiter (preview only): -1 dBFS ceiling, signal untouched below it.
 - Until Stage 3, blocks without sound output 0 and say "no sound until Stage 3".
+- Blocks are compact: 160 wide, ports 44 apart, settings in short lines. Every value still
+  shows on the block; the panel spells the settings out.
 - The WAV is remembered on the device and never stored in patch files.
 
 ## Defaults stated to the owner, no objection

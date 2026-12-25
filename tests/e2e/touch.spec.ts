@@ -4,7 +4,7 @@ import { expect, test } from '@playwright/test';
 import type { CDPSession, Page } from '@playwright/test';
 
 type XY = { x: number; y: number };
-const W = 208;
+const W = 160;
 
 class Finger {
   constructor(private cdp: CDPSession) {}
@@ -38,7 +38,7 @@ const add = (page: Page, name: string) => page.locator('#palette').getByRole('bu
 async function port(page: Page, id: number, row: number | null): Promise<XY> {
   const [p, v] = [await patch(page), await view(page)];
   const b = p.blocks[id];
-  const at = row === null ? { x: b.x + W, y: b.y + 22 } : { x: b.x, y: b.y + 44 + 44 * row + 22 };
+  const at = row === null ? { x: b.x + W, y: b.y + 14 } : { x: b.x, y: b.y + 36 + 44 * row };
   return { x: at.x * v.z + v.x, y: at.y * v.z + v.y };
 }
 async function open(page: Page) {

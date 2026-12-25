@@ -1,5 +1,5 @@
 // The panel for the selected block or cable: every number, switch and limit.
-import { BLOCK_DEFS, delayBytes, formatKB, limitNotes, numberProblem } from '../model/blocks';
+import { BLOCK_DEFS, delayBytes, formatKB, isWarning, limitNotes, numberProblem } from '../model/blocks';
 import type { Block, NumberDef } from '../model/blocks';
 import { digitAt, formatNumber, leadingPlace, parseNumber, stepAtPlace } from '../model/decimal';
 import { blockName, cableInto, removeBlock, removeCable, setNumber, setPot, setSwitch, setToggle } from '../model/patch';
@@ -142,7 +142,7 @@ export class Inspector {
     }
     if (b.type === 'delay') this.el.append(h('div', 'note', `memory ${formatKB(delayBytes(b))}`));
     for (const note of limitNotes(b, !!cableInto(p, b.id, 'time'))) {
-      this.el.append(h('div', /^(CLIPS|held|no sound)/.test(note) ? 'note loud' : 'note', note));
+      this.el.append(h('div', isWarning(note) ? 'note loud' : 'note', note));
     }
     this.el.append(button('Delete block', () => { this.typed = null; this.store.commit(removeBlock(this.store.base, b.id)); }, 'delete'));
   }

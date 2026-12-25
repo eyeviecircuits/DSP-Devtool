@@ -1,16 +1,17 @@
 // Where everything on a block sits, in canvas units (1 unit = 1 pt at zoom 1).
-import { BLOCK_DEFS, NO_SOUND, delayBytes, formatKB, limitNotes } from '../model/blocks';
+import { BLOCK_DEFS, delayBytes, formatKB, isWarning, limitNotes, minDelay } from '../model/blocks';
 import type { Block } from '../model/blocks';
 import { formatNumber } from '../model/decimal';
 import { blockName, cableInto } from '../model/patch';
 import type { Cable, Patch } from '../model/patch';
 
-export const WIDTH = 208;
-export const HEAD = 44;
-export const ROW = 44;
-export const LINE = 18;
-export const PLOT = 64;
-const PAD = 8;
+export const WIDTH = 160;
+export const HEAD = 28; // title and output port
+export const ROW = 44; // between input ports, so each one is a full touch target
+export const LINE = 14;
+export const PLOT = 40;
+const FIRST = 36; // first input port, close under the title
+const PAD = 6;
 
 export interface Point { x: number; y: number }
 export interface Port extends Point { block: number; input: string | null } // null input = the output
@@ -20,7 +21,7 @@ export interface TextLine { label: string; value?: string; loud?: boolean }
 const inputCount = (b: Block) => BLOCK_DEFS[b.type].inputs.length;
 
 export const inputPort = (b: Block, i: number): Port =>
-  ({ block: b.id, input: BLOCK_DEFS[b.type].inputs[i]!.key, x: b.x, y: b.y + HEAD + ROW * i + ROW / 2 });
+  ({ block: b.id, input: BLOCK_DEFS[b.type].inputs[i]!.key, x: b.x, y: b.y + FIRST + ROW * i });
 export const outputPort = (b: Block): Port | null =>
   BLOCK_DEFS[b.type].hasOutput ? { block: b.id, input: null, x: b.x + WIDTH, y: b.y + HEAD / 2 } : null;
 
@@ -51,29 +52,45 @@ export function curveAt([a, b, c, d]: [Point, Point, Point, Point], t: number): 
   };
 }
 
+/** Bottom of the input rows, where the settings start. */
+export const bodyTop = (b: Block) => (inputCount(b) ? FIRST + ROW * (inputCount(b) - 1) + 20 : HEAD);
+/** The input row at a height within the block, or -1. */
+export const rowAt = (b: Block, y: number) => (y < HEAD || y >= bodyTop(b) ? -1 : Math.round((y - FIRST) / ROW));
+
 /** What an input row shows: its cable's source, or the number used without one. */
 export function inputValue(p: Patch, b: Block, key: string): string {
   const c = cableInto(p, b.id, key);
-  return c ? `< ${blockName(p.blocks[c.from]!)}` : formatNumber(b.numbers[key]!);
+  return c ? `<${blockName(p.blocks[c.from]!)}` : formatNumber(b.numbers[key]!);
 }
 
-/** Everything below the input rows. */
+/** Everything below the input rows: every setting, kept short. The panel spells them out. */
 export function textLines(p: Patch, b: Block): TextLine[] {
-  const d = BLOCK_DEFS[b.type];
-  if (b.type === 'pot') return [{ label: 'position', value: formatNumber(p.pots[Number(b.switches.index) - 1]!) }, { label: NO_SOUND, loud: true }];
-  if (b.type === 'toggle') return [{ label: 'position', value: String(p.toggles[Number(b.switches.index) - 1]!) }, { label: NO_SOUND, loud: true }];
-  const lines: TextLine[] = d.switches.map((s) => ({ label: s.label, value: b.switches[s.key]! }));
-  for (const n of d.numbers) lines.push({ label: n.label, value: formatNumber(b.numbers[n.key]!) });
-  if (b.type === 'delay') lines.push({ label: 'memory', value: formatKB(delayBytes(b)) });
-  for (const label of limitNotes(b, !!cableInto(p, b.id, 'time'))) {
-    lines.push({ label, loud: label.startsWith('CLIPS') || label.startsWith('held') || label === NO_SOUND });
+  const w = b.switches;
+  const n = (key: string) => formatNumber(b.numbers[key]!);
+  const lines: TextLine[] = [];
+  if (b.type === 'pot') lines.push({ label: 'position', value: formatNumber(p.pots[Number(w.index) - 1]!) });
+  if (b.type === 'toggle') lines.push({ label: 'position', value: String(p.toggles[Number(w.index) - 1]!) });
+  if (b.type === 'delay') {
+    lines.push({ label: `${w.unit} ${w.interp} ${w.storage}` },
+      { label: `${minDelay(b)}..${n('max')}`, value: formatKB(delayBytes(b)) });
   }
+  if (b.type === 'curve') {
+    const x = `x ${n('xmin')}..${n('xmax')}`;
+    const y = `y ${n('ymin')}..${n('ymax')}`;
+    if (x.length + y.length <= 20) lines.push({ label: x, value: y });
+    else lines.push({ label: x }, { label: y });
+    lines.push({ label: `${w.outside} ${w.join}`, value: n('size') });
+  }
+  if (b.type === 'smooth') lines.push({ label: 'unit', value: w.unit! });
+  if (b.type === 'ramp') lines.push({ label: 'rate in Hz' });
+  if (b.type === 'noise') lines.push({ label: 'seed', value: n('seed') });
+  for (const label of limitNotes(b, !!cableInto(p, b.id, 'time'))) if (isWarning(label)) lines.push({ label, loud: true });
   return lines;
 }
 
 export function blockHeight(p: Patch, b: Block): number {
   const lines = textLines(p, b).length;
-  return HEAD + ROW * inputCount(b) + (b.shape ? PLOT + PAD : 0) + (lines ? lines * LINE + PAD : 0);
+  return bodyTop(b) + (b.shape ? PLOT + PAD : 0) + (lines ? lines * LINE + PAD : 0);
 }
 
 export interface Box { x0: number; y0: number; x1: number; y1: number }

@@ -5,8 +5,8 @@ import { addBlock, blockName, blocksOf, cableInto, cablesOf, connect, moveBlock,
 import type { Patch } from '../model/patch';
 import type { Store } from '../store';
 import {
-  HEAD, LINE, PLOT, ROW, WIDTH, blockBox, blockHeight, cableCurve, cableEnds, curveAt, inputPort,
-  inputValue, outputPort, patchBox, portsOf, textLines,
+  HEAD, LINE, PLOT, WIDTH, blockBox, blockHeight, bodyTop, cableCurve, cableEnds, curveAt, inputPort,
+  inputValue, outputPort, patchBox, portsOf, rowAt, textLines,
 } from './geometry';
 import type { Box, Point, Port } from './geometry';
 
@@ -193,7 +193,7 @@ export class PatchCanvas {
     if (port) return { kind: 'port', port };
     const block = this.blockAt(at);
     if (block) {
-      const row = Math.floor((this.toWorld(at).y - block.y - HEAD) / ROW);
+      const row = rowAt(block, this.toWorld(at).y - block.y);
       return { kind: 'block', id: block.id, row: BLOCK_DEFS[block.type].inputs[row]?.key ?? null };
     }
     const p = this.store.patch;
@@ -463,8 +463,8 @@ export class PatchCanvas {
       ctx.lineWidth = 1.5 * px;
       ctx.strokeRect(at.x - WIDTH / 2, at.y - HEAD / 2, WIDTH, HEAD);
       ctx.fillStyle = c.accent;
-      ctx.font = '14px ui-monospace, Menlo, monospace';
-      ctx.fillText(BLOCK_DEFS[this.ghost.type].title, at.x - WIDTH / 2 + 14, at.y);
+      ctx.font = '600 12px ui-monospace, Menlo, monospace';
+      ctx.fillText(BLOCK_DEFS[this.ghost.type].title, at.x - WIDTH / 2 + 11, at.y);
     }
     this.drawMs = performance.now() - t0;
   }
@@ -490,35 +490,37 @@ export class PatchCanvas {
     ctx.lineWidth = (picked ? 3 : 1) * px;
     ctx.strokeRect(b.x, b.y, WIDTH, height);
 
-    const left = b.x + 14;
-    const right = b.x + WIDTH - 12;
+    const left = b.x + 11;
+    const right = b.x + WIDTH - 8;
+    const inner = right - left;
     ctx.fillStyle = c.line;
-    ctx.font = '600 15px ui-monospace, Menlo, monospace';
+    ctx.font = '600 12px ui-monospace, Menlo, monospace';
     const name = blockName(b);
     ctx.fillText(name, left, b.y + HEAD / 2);
 
     const legible = this.view.z >= 0.3;
     if (legible) {
-      ctx.font = '13px ui-monospace, Menlo, monospace';
+      ctx.font = '11px ui-monospace, Menlo, monospace';
       const pair = (label: string, value: string | undefined, y: number, loud = false) => {
         ctx.fillStyle = loud ? c.accent : c.dim;
-        ctx.fillText(label, left, y);
+        ctx.fillText(label, left, y, inner);
         if (value === undefined) return;
+        const room = inner - ctx.measureText(label).width - 6; // long values are squeezed, never cut
         ctx.fillStyle = c.line;
         ctx.textAlign = 'right';
-        ctx.fillText(value, right, y);
+        ctx.fillText(value, right, y, Math.max(20, room));
         ctx.textAlign = 'left';
       };
       const inputs = BLOCK_DEFS[b.type].inputs;
       inputs.forEach((n, i) => pair(n.label, inputValue(p, b, n.key), inputPort(b, i).y));
-      let y = b.y + HEAD + ROW * inputs.length;
+      let y = b.y + bodyTop(b);
       if (b.shape) {
         ctx.strokeStyle = c.dim;
         ctx.lineWidth = px;
-        ctx.strokeRect(left, y, WIDTH - 26, PLOT);
+        ctx.strokeRect(left, y, inner, PLOT);
         ctx.strokeStyle = c.line;
         ctx.beginPath();
-        for (const [u, t] of b.shape.points) ctx.lineTo(left + u * (WIDTH - 26), y + (1 - t) * PLOT);
+        for (const [u, t] of b.shape.points) ctx.lineTo(left + u * inner, y + (1 - t) * PLOT);
         ctx.stroke();
         y += PLOT + 4;
       }
@@ -542,7 +544,7 @@ export class PatchCanvas {
     for (const port of portsOf(b)) {
       const used = port.input === null ? cablesOf(p).some((k) => k.from === b.id) : !!cableInto(p, b.id, port.input);
       ctx.beginPath();
-      ctx.arc(port.x, port.y, 6, 0, Math.PI * 2);
+      ctx.arc(port.x, port.y, 5, 0, Math.PI * 2);
       ctx.fillStyle = used ? c.line : c.bg;
       ctx.fill();
       ctx.stroke();
