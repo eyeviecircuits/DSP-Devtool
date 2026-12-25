@@ -1,5 +1,5 @@
 // Where everything on a block sits, in canvas units (1 unit = 1 pt at zoom 1).
-import { BLOCK_DEFS, delayBytes, formatKB, limitNotes } from '../model/blocks';
+import { BLOCK_DEFS, NO_SOUND, delayBytes, formatKB, limitNotes } from '../model/blocks';
 import type { Block } from '../model/blocks';
 import { formatNumber } from '../model/decimal';
 import { blockName, cableInto } from '../model/patch';
@@ -60,13 +60,13 @@ export function inputValue(p: Patch, b: Block, key: string): string {
 /** Everything below the input rows. */
 export function textLines(p: Patch, b: Block): TextLine[] {
   const d = BLOCK_DEFS[b.type];
-  if (b.type === 'pot') return [{ label: 'position', value: formatNumber(p.pots[Number(b.switches.index) - 1]!) }];
-  if (b.type === 'toggle') return [{ label: 'position', value: String(p.toggles[Number(b.switches.index) - 1]!) }];
+  if (b.type === 'pot') return [{ label: 'position', value: formatNumber(p.pots[Number(b.switches.index) - 1]!) }, { label: NO_SOUND, loud: true }];
+  if (b.type === 'toggle') return [{ label: 'position', value: String(p.toggles[Number(b.switches.index) - 1]!) }, { label: NO_SOUND, loud: true }];
   const lines: TextLine[] = d.switches.map((s) => ({ label: s.label, value: b.switches[s.key]! }));
   for (const n of d.numbers) lines.push({ label: n.label, value: formatNumber(b.numbers[n.key]!) });
   if (b.type === 'delay') lines.push({ label: 'memory', value: formatKB(delayBytes(b)) });
   for (const label of limitNotes(b, !!cableInto(p, b.id, 'time'))) {
-    lines.push({ label, loud: label.startsWith('CLIPS') || label.startsWith('held') });
+    lines.push({ label, loud: label.startsWith('CLIPS') || label.startsWith('held') || label === NO_SOUND });
   }
   return lines;
 }

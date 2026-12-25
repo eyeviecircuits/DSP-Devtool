@@ -87,8 +87,9 @@ export const SAMPLE_RATE = 48000;
 export const DELAY_BUDGET = 512 * 1024;
 
 export const minDelay = (b: Block) => (b.switches.interp === 'cubic' ? 2 : 1);
+/** Cubic reads one sample past the longest delay, so it stores one more. */
 export const delayBytes = (b: Block) =>
-  b.type === 'delay' ? b.numbers.max! * (b.switches.storage === 'int16' ? 2 : 4) : 0;
+  b.type === 'delay' ? (b.numbers.max! + (b.switches.interp === 'cubic' ? 1 : 0)) * (b.switches.storage === 'int16' ? 2 : 4) : 0;
 export const formatKB = (bytes: number) => `${formatNumber(Math.round(bytes / 1024 * 100) / 100)} KB`;
 
 /** Why a value can't be used, or null. Only limits that really exist are listed here. */
@@ -106,8 +107,16 @@ export function numberProblem(b: Block, key: string, v: number): string | null {
   return null;
 }
 
+/** Blocks that make sound so far. The rest output 0. */
+const SOUNDING: BlockType[] = ['in', 'out', 'delay', 'add', 'multiply'];
+export const NO_SOUND = 'no sound until Stage 3';
+
 /** Real limits and units, shown on the block and in the inspector. */
 export function limitNotes(b: Block, timeConnected: boolean): string[] {
+  return SOUNDING.includes(b.type) ? unitNotes(b, timeConnected) : [NO_SOUND, ...unitNotes(b, timeConnected)];
+}
+
+function unitNotes(b: Block, timeConnected: boolean): string[] {
   if (b.type === 'delay') {
     const min = minDelay(b);
     const max = b.numbers.max!;

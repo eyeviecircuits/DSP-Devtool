@@ -35,6 +35,8 @@ export class PatchCanvas {
   selection: Selection = null;
   /** Last draw time in ms, read by the performance test. */
   drawMs = 0;
+  /** Trouble the engine reported, by block id. */
+  alerts = new Map<number, string>();
   onSelect: (s: Selection) => void = () => {};
   onViewChange: () => void = () => {};
   /** Screen area not covered by panels. */
@@ -91,6 +93,15 @@ export class PatchCanvas {
       x: area.x0 + w / 2 - (box.x0 + box.x1) / 2 * z,
       y: area.y0 + h / 2 - (box.y0 + box.y1) / 2 * z, z,
     });
+  }
+
+  centre(id: number) {
+    const b = this.store.patch.blocks[id];
+    if (!b) return;
+    const a = this.clearArea();
+    const z = Math.max(this.view.z, 0.6);
+    const box = blockBox(this.store.patch, b);
+    this.setView({ x: (a.x0 + a.x1) / 2 - (box.x0 + box.x1) / 2 * z, y: (a.y0 + a.y1) / 2 - (box.y0 + box.y1) / 2 * z, z });
   }
 
   /** Slide a block out from under the panels if they cover it. */
@@ -515,6 +526,14 @@ export class PatchCanvas {
         pair(line.label, line.value, y + LINE / 2, line.loud);
         y += LINE;
       }
+    }
+
+    const alert = this.alerts.get(b.id);
+    if (alert) {
+      ctx.strokeStyle = c.accent;
+      ctx.lineWidth = 4 * px;
+      ctx.strokeRect(b.x, b.y, WIDTH, height);
+      this.tag({ x: b.x + WIDTH / 2, y: b.y - 14 * px }, alert, c.accent);
     }
 
     // A filled port has a cable on it.

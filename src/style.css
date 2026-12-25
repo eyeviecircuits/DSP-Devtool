@@ -27,8 +27,15 @@ button:disabled { color: var(--dim); border-color: var(--grid); background: var(
   position: absolute; top: 0; left: 0; right: 0; display: flex; background: var(--bg);
   border-bottom: 1px solid var(--line); padding: var(--top) var(--right) 0 var(--left);
 }
-#buttons { display: flex; flex: none; }
-#buttons button { border-width: 0 1px 0 0; padding: 0 14px; }
+#buttons, #sound { display: flex; flex: none; }
+#toolbar button { border-width: 0 1px 0 0; padding: 0 11px; }
+#sound { border-right: 3px double var(--line); }
+#sound .transport { width: 72px; font-weight: 600; }
+#limiter { align-self: center; margin-left: 8px; padding: 4px 6px; background: var(--accent); color: var(--bg); white-space: nowrap; }
+#fault {
+  position: absolute; top: calc(var(--top) + 53px); left: calc(var(--left) + 96px); display: flex; align-items: center; gap: 8px;
+  max-width: calc(100vw - 104px); padding: 6px 6px 6px 12px; background: var(--bg); border: 3px solid var(--accent);
+}
 #name {
   flex: 1; min-width: 60px; height: 44px; border: 0; border-radius: 0; padding: 0 12px; text-align: right;
   background: none; color: inherit; font: 16px ui-monospace, Menlo, monospace; -webkit-user-select: text; user-select: text;
@@ -81,14 +88,14 @@ button:disabled { color: var(--dim); border-color: var(--grid); background: var(
   display: flex; justify-content: space-between; gap: 16px; white-space: nowrap; overflow: hidden;
   padding: 4px calc(8px + var(--right)) 0 calc(8px + var(--left)); font-size: 12px; background: var(--bg); border-top: 1px solid var(--line);
 }
-#state { color: var(--dim); }
+#memory { flex: none; }
+#state { color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
 #messages { position: absolute; left: 100px; bottom: calc(var(--bottom) + 32px); max-width: min(560px, calc(100vw - 112px)); }
 .message { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 6px 6px 6px 12px; background: var(--bg); border: 1px solid var(--accent); -webkit-user-select: text; user-select: text; }
 .message span { flex: 1; }
 
 @media (max-width: 700px) {
   #panel { left: 0; width: auto; top: 45%; border-left: 0; border-top: 1px solid var(--line); padding-left: calc(12px + var(--left)); }
-  #toolbar { flex-wrap: wrap; }
-  #buttons { overflow-x: auto; flex: 1 1 100%; touch-action: pan-x; }
+  #toolbar { overflow-x: auto; touch-action: pan-x; }
   #name { display: none; }
 }

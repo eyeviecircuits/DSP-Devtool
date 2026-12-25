@@ -1,0 +1,109 @@
+// The page's side of the preview: starts audio and sends patches to the engine.
+import { SAMPLE_RATE } from '../model/blocks';
+import { compilePatch } from '../model/compile';
+import type { Patch } from '../model/patch';
+
+export class Player {
+  playing = false;
+  /** Block that produced NaN or infinity; 0 if none. */
+  fault = 0;
+  /** Loudest sample while limiting; 0 when the limiter is idle. */
+  peak = 0;
+  noMemory: number[] = [];
+  onChange: () => void = () => {};
+  node: AudioWorkletNode | null = null;
+  private ctx: AudioContext | null = null;
+  private loading: Promise<void> | null = null;
+  private wav: Float32Array | null = null;
+  private patch: Patch | null = null;
+  private sent = '';
+
+  constructor(private version: string) {}
+
+  /** Call directly from a tap: Safari only starts audio then. */
+  async play() {
+    if (!this.ctx) {
+      // Without this the iPad's silent mode would mute the app.
+      const session = (navigator as { audioSession?: { type: string } }).audioSession;
+      if (session) session.type = 'playback';
+      this.ctx = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: 'interactive' });
+      this.ctx.onstatechange = () => this.stateChanged();
+    }
+    const ctx = this.ctx;
+    this.playing = true;
+    this.onChange();
+    const resumed = ctx.resume();
+    try {
+      this.loading ??= this.load(ctx);
+      await Promise.all([resumed, this.loading]);
+    } catch (e) {
+      this.loading = null;
+      this.playing = false;
+      this.onChange();
+      throw e;
+    }
+    this.sendPatch();
+  }
+
+  async pause() {
+    this.playing = false;
+    this.peak = 0;
+    this.onChange();
+    await this.ctx?.suspend();
+  }
+
+  private async load(ctx: AudioContext) {
+    if (ctx.sampleRate !== SAMPLE_RATE) throw new Error(`audio runs at ${ctx.sampleRate} Hz here, not 48000`);
+    const [wasm] = await Promise.all([
+      fetch(`./engine.wasm?v=${this.version}`).then((r) => { if (!r.ok) throw new Error('engine missing'); return r.arrayBuffer(); }),
+      ctx.audioWorklet.addModule(`./worklet.js?v=${this.version}`),
+    ]);
+    const node = new AudioWorkletNode(ctx, 'patch-player', { numberOfInputs: 0, outputChannelCount: [1], processorOptions: { wasm } });
+    node.port.onmessage = ({ data }: MessageEvent<{ fault?: number; peak?: number; noMemory?: number[] }>) => {
+      if (data.fault !== undefined) this.fault = data.fault;
+      if (data.peak !== undefined) this.peak = this.playing ? data.peak : 0;
+      if (data.noMemory) this.noMemory = data.noMemory;
+      this.onChange();
+    };
+    node.onprocessorerror = () => { this.playing = false; this.onChange(); };
+    node.connect(ctx.destination);
+    this.node = node;
+    if (this.wav) node.port.postMessage({ wav: this.wav });
+    this.sent = '';
+    this.sendPatch();
+  }
+
+  /** iPadOS stops audio for calls and when locked. Show that, and pick up again when possible. */
+  private stateChanged() {
+    if (this.playing && this.ctx?.state !== 'running' && !document.hidden) void this.ctx?.resume().catch(() => {});
+    this.onChange();
+  }
+  returned() { if (this.playing && this.ctx?.state !== 'running') void this.ctx?.resume().catch(() => {}); }
+
+  setPatch(p: Patch) {
+    this.patch = p;
+    if (this.playing) this.sendPatch();
+  }
+
+  setWav(samples: Float32Array) {
+    this.wav = samples;
+    this.node?.port.postMessage({ wav: samples });
+  }
+
+  /** Clear everything the blocks remember, including a fault. */
+  reset() {
+    this.fault = 0;
+    this.node?.port.postMessage({ reset: true });
+    this.onChange();
+  }
+
+  private sendPatch() {
+    if (!this.node || !this.patch) return;
+    const program = compilePatch(this.patch);
+    // Moving a block changes nothing here.
+    const key = new Uint32Array(program).join();
+    if (key === this.sent) return;
+    this.sent = key;
+    this.node.port.postMessage({ program }, [program]);
+  }
+}

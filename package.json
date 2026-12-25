@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build && node scripts/build-sw.mjs",
+    "engine": "scripts/build-engine.sh",
+    "build": "npm run engine && tsc --noEmit && vite build && node scripts/build-sw.mjs",
     "preview": "vite preview --port 4173 --strictPort",
     "test": "vitest run",
     "e2e": "npm run build && playwright test --project touch --trace off"

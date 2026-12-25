@@ -17,14 +17,18 @@
 <body>
 <canvas id="canvas"></canvas>
 <header id="toolbar">
+  <div id="sound"></div>
   <div id="buttons"></div>
+  <span id="limiter" hidden></span>
   <input id="name" type="text" aria-label="Patch name" autocomplete="off" autocapitalize="off" spellcheck="false">
 </header>
 <nav id="palette" aria-label="Blocks"></nav>
 <aside id="panel" hidden></aside>
+<div id="fault" role="alert" hidden></div>
 <div id="messages" role="status"></div>
 <footer id="status"><span id="memory"></span><span id="state"></span></footer>
 <input id="picker" type="file" accept=".json,application/json" hidden>
+<input id="wav-picker" type="file" accept=".wav,audio/wav,audio/x-wav,audio/vnd.wave" hidden>
 <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

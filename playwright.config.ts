@@ -8,8 +8,8 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   use: { baseURL: 'http://localhost:4173/dsp-devtool/', viewport: { width: 1180, height: 820 }, hasTouch: true },
   projects: [
-    { name: 'touch', testMatch: 'touch.spec.ts', use: { browserName: 'chromium' } },
-    { name: 'webkit', testMatch: 'webkit.spec.ts', use: { browserName: 'webkit' } },
+    { name: 'touch', testMatch: ['touch.spec.ts', 'sound.spec.ts'], use: { browserName: 'chromium' } },
+    { name: 'webkit', testMatch: ['webkit.spec.ts', 'sound.spec.ts'], use: { browserName: 'webkit' } },
   ],
   webServer: {
     command: 'npx vite preview --base /dsp-devtool/ --port 4173 --strictPort',

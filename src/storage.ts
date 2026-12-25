@@ -2,6 +2,7 @@
 import type { Delta } from './model/history';
 import { fromFile, toFile } from './model/patch';
 import type { Patch } from './model/patch';
+import type { Wav } from './audio/wav';
 
 export interface Saved { patch: Patch; history: Delta[]; cursor: number }
 
@@ -42,6 +43,16 @@ export class Storage {
       await done(w);
       throw e;
     }
+  }
+
+  /** The last imported WAV. It stays on this device and never goes into patch files. */
+  async loadWav(): Promise<Wav | null> {
+    return (await result(this.db.transaction('state').objectStore('state').get('wav')) as Wav | undefined) ?? null;
+  }
+  saveWav(wav: Wav): Promise<void> {
+    const t = this.db.transaction('state', 'readwrite');
+    t.objectStore('state').put(wav, 'wav');
+    return done(t);
   }
 
   /** One transaction, so a sudden close can't leave the patch and history out of step. */

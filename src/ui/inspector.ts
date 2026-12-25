@@ -142,7 +142,7 @@ export class Inspector {
     }
     if (b.type === 'delay') this.el.append(h('div', 'note', `memory ${formatKB(delayBytes(b))}`));
     for (const note of limitNotes(b, !!cableInto(p, b.id, 'time'))) {
-      this.el.append(h('div', /^(CLIPS|held)/.test(note) ? 'note loud' : 'note', note));
+      this.el.append(h('div', /^(CLIPS|held|no sound)/.test(note) ? 'note loud' : 'note', note));
     }
     this.el.append(button('Delete block', () => { this.typed = null; this.store.commit(removeBlock(this.store.base, b.id)); }, 'delete'));
   }

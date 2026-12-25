@@ -1,6 +1,9 @@
 import './style.css';
 import { BLOCK_DEFS, BLOCK_ORDER, DELAY_BUDGET, formatKB } from './model/blocks';
-import { canAdd, emptyPatch, parsePatch, removeBlock, removeCable, serialize, totalDelayBytes } from './model/patch';
+import { blockName, canAdd, emptyPatch, parsePatch, removeBlock, removeCable, serialize, totalDelayBytes } from './model/patch';
+import { Player } from './audio/player';
+import { describeWav, readWav } from './audio/wav';
+import type { Wav } from './audio/wav';
 import { Storage } from './storage';
 import { Store } from './store';
 import { PatchCanvas } from './ui/canvas';
@@ -12,6 +15,7 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 
 const store = new Store();
 const canvas = new PatchCanvas($<HTMLCanvasElement>('canvas'), store);
+const player = new Player(__BUILD__);
 const inspector = new Inspector($('panel'), store, () => canvas.select(null));
 canvas.onSelect = (s) => inspector.show(s);
 canvas.clearArea = () => {
@@ -78,6 +82,7 @@ picker.addEventListener('change', async () => {
     canvas.reset();
     canvas.select(null);
     store.commit(patch);
+    player.reset(); // a different patch: don't let old delay contents leak into it
     canvas.fit();
   } catch (e) { message(`Couldn't open ${file.name}: ${(e as Error).message}`); }
 });
@@ -89,6 +94,53 @@ $('buttons').append(
   undo, redo,
   button('Fit', () => canvas.fit()),
 );
+
+// --- Sound -------------------------------------------------------------------
+
+const play = button('Play', () => {
+  if (player.playing) void player.pause();
+  else player.play().catch((e) => message(`Couldn't start audio: ${(e as Error).message}`));
+}, 'transport');
+const wavPicker = $<HTMLInputElement>('wav-picker');
+$('sound').append(play, button('WAV', () => wavPicker.click()), button('Reset audio', () => player.reset()));
+
+let wavText = 'no WAV: In is silent';
+function useWav(w: Wav) {
+  player.setWav(w.samples);
+  wavText = describeWav(w);
+  status();
+}
+wavPicker.addEventListener('change', async () => {
+  const file = wavPicker.files?.[0];
+  wavPicker.value = '';
+  if (!file) return;
+  try {
+    const w = await readWav(file);
+    useWav(w);
+    await store.storage?.saveWav(w).catch((e) => message(`The WAV plays now but couldn't be kept for next time: ${String(e)}`));
+  } catch (e) { message(`Couldn't open ${file.name}: ${(e as Error).message}`); }
+});
+
+let shownFault = 0;
+player.onChange = () => {
+  play.textContent = player.playing ? 'Pause' : 'Play';
+  play.classList.toggle('on', player.playing);
+  $('limiter').hidden = !player.peak;
+  if (player.peak) $('limiter').textContent = `LIMITING +${(20 * Math.log10(player.peak) + 1).toFixed(1)} dB`;
+
+  const bad = player.fault;
+  canvas.alerts = new Map(player.noMemory.map((id) => [id, 'no preview memory: outputs 0']));
+  if (bad) canvas.alerts.set(bad, 'NaN or infinite');
+  canvas.redraw();
+  if (bad === shownFault) return;
+  shownFault = bad;
+  const b = store.patch.blocks[bad];
+  $('fault').hidden = !bad;
+  $('fault').replaceChildren(
+    h('span', '', `MUTED: ${b ? blockName(b) : `block #${bad}`} went to NaN or infinity.`),
+    button('Show', () => canvas.centre(bad)), button('Reset', () => player.reset()));
+};
+document.addEventListener('visibilitychange', () => { if (!document.hidden) player.returned(); });
 
 // --- Palette: tap to add, or drag onto the canvas ----------------------------
 
@@ -141,7 +193,7 @@ addEventListener('keydown', (e) => {
 let autosave = 'autosave starting';
 let offline = 'offline: not ready';
 function status() {
-  $('state').textContent = `${autosave} | ${offline} | build ${__BUILD__}`;
+  $('state').textContent = `${wavText} | ${autosave} | ${offline} | build ${__BUILD__}`;
 }
 function sync() {
   const used = totalDelayBytes(store.patch);
@@ -151,6 +203,7 @@ function sync() {
 }
 store.subscribe((e) => {
   sync();
+  try { player.setPatch(store.patch); } catch (err) { message((err as Error).message); }
   if (e === 'commit') syncControls();
 });
 function syncControls() {
@@ -191,6 +244,8 @@ async function start() {
       const saved = await storage.load();
       if (saved) store.restore(saved);
     } catch (e) { message(`The autosaved patch couldn't be read: ${(e as Error).message} A copy was kept.`); }
+    const wav = await storage.loadWav().catch(() => null);
+    if (wav) useWav(wav);
     if (mine) {
       store.storage = storage;
       autosave = 'autosave on';
@@ -204,6 +259,7 @@ async function start() {
   let view: View | null = null;
   try { view = JSON.parse(localStorage.getItem('view') ?? 'null') as View | null; } catch { /* use fit */ }
   if (view && [view.x, view.y, view.z].every(Number.isFinite) && view.z > 0) canvas.setView(view); else canvas.fit();
+  player.setPatch(store.patch);
   sync();
   syncControls();
   status();
@@ -224,7 +280,7 @@ function offlineSupport() {
 }
 
 // Read by the browser tests.
-Object.assign(window, { patcher: { store, canvas } });
+Object.assign(window, { patcher: { store, canvas, player } });
 
 await start();
 offlineSupport();

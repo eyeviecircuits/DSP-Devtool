@@ -99,7 +99,7 @@ export function connect(p: Patch, from: number, to: number, input: string): Patc
 // --- Loops ---------------------------------------------------------------
 
 /** A Delay's signal only affects later samples; every other input affects this one. */
-const sameSample = (p: Patch, c: Cable) => !(p.blocks[c.to]!.type === 'delay' && c.input === 'signal');
+export const sameSample = (p: Patch, c: Cable) => !(p.blocks[c.to]!.type === 'delay' && c.input === 'signal');
 
 function reaches(cables: Cable[], start: number, goal: number): boolean {
   const next = new Map<number, number[]>();
