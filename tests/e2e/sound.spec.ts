@@ -1,4 +1,8 @@
 // Plays real audio through the built app and listens to what comes out.
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 
@@ -106,14 +110,30 @@ test('runaway feedback mutes, names the block, and resets', async ({ page }) => 
   await hear(page, 0.5 / 1.5);
 });
 
-test('sound works offline', async ({ page, context }) => {
+test('sound works with the server gone', async ({ page, context }) => {
+  // A real server that really stops, since WebKit's simulated offline mode fails by itself.
+  const types: Record<string, string> = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', png: 'image/png' };
+  const server = createServer(async (req, res) => {
+    const path = new URL(req.url!, 'http://x').pathname.replace(/^\/sub\//, '') || 'index.html';
+    try {
+      const body = await readFile(join('dist', path));
+      res.writeHead(200, { 'content-type': types[path.split('.').at(-1)!] ?? 'application/octet-stream' }).end(body);
+    } catch { res.writeHead(404).end(); }
+  });
+  await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/sub/`;
+  await page.goto(url);
+  await page.waitForSelector('body[data-ready]');
   await expect(page.locator('#state')).toContainText('offline ready');
   await load(page, 'half.wav', steady(0.5));
   await setPatch(page, [['In'], ['Out']], [[1, 2, 'signal']]);
   await page.close();
-  await context.setOffline(true);
+  server.closeAllConnections();
+  await new Promise((ok) => server.close(ok));
+  await expect(fetch(url)).rejects.toThrow(); // it is gone
+
   const again = await context.newPage();
-  await again.goto('./');
+  await again.goto(url);
   await again.waitForSelector('body[data-ready]');
   await press(again, 'Play');
   await hear(again, 0.5);
