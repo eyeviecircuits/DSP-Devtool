@@ -30,8 +30,6 @@ export function button(text: string, onTap: () => void, cls = ''): HTMLButtonEle
 
 /** Things the bar can ask for that reach beyond one block. */
 export interface BarActions {
-  paint: (id: number, input: string) => void;
-  isPainted: (id: number, input: string) => boolean;
   expose: ((id: number, input: string) => void) | null; // only inside a group
   group: (ids: number[]) => void;
   duplicate: (ids: number[]) => void;
@@ -241,10 +239,8 @@ export class Inspector {
     const kids: HTMLElement[] = [value];
     if (active) kids.push(this.digits(f, value));
     const act = this.actions(b.id);
-    if (inputsOf(b).some((k) => k.key === n.key) && (active || cable !== null)) {
-      const again = cable !== null && act.isPainted(b.id, n.key);
-      if (cable === null || again) kids.push(button(again ? 'Paint again' : 'Paint', () => { this.flush(); act.paint(b.id, n.key); }, 'paint'));
-      if (cable === null && act.expose) kids.push(button('Make input', () => { this.flush(); act.expose!(b.id, n.key); }));
+    if (active && cable === null && act.expose && inputsOf(b).some((k) => k.key === n.key)) {
+      kids.push(button('Make input', () => { this.flush(); act.expose!(b.id, n.key); }));
     }
     if (cable !== null) kids.push(button('Unplug', () => { this.flush(); this.store.commit(removeCable(this.store.base, cable)); }));
     const from = cable === null ? '' : ` < ${blockName(p.blocks[p.cables[cable]!.from]!)}, unplugged value:`;

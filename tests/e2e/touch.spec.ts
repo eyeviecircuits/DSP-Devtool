@@ -375,38 +375,6 @@ test('two pots at once', async ({ page }) => {
   expect(pots[1]).toBeCloseTo(0.25, 1);
 });
 
-test('painting a control', async ({ page }) => {
-  await add(page, 'Delay');
-  await page.evaluate(() => { const { store } = (window as any).patcher; const p = structuredClone(store.patch); p.blocks[1].numbers.time = 1000; store.commit(p); });
-  await page.touchscreen.tap((await port(page, 1, 1)).x, (await port(page, 1, 1)).y); // the time input opens its number
-  await page.getByRole('button', { name: 'Paint', exact: true }).tap();
-  const s = (await page.locator('#paint canvas').boundingBox())!;
-  const [top, bottom] = [78, s.height - 24];
-  const y = (k: number) => bottom - (bottom - top) * k;
-  await finger.touch('touchStart', [{ x: 100, y: y(0.25) }]);
-  for (let i = 1; i <= 20; i++) { await finger.touch('touchMove', [{ x: 100 + i * 30, y: y(0.25 + i * 0.025) }]); await page.waitForTimeout(20); }
-  expect((await patch(page)).blocks[1].numbers.time).toBeCloseTo(1500, -1); // heard while drawing
-  await finger.touch('touchEnd', []);
-  const p = await patch(page);
-  const [curve, ramp] = [p.blocks[2], p.blocks[3]];
-  expect([curve.type, ramp.type]).toEqual(['curve', 'ramp']);
-  expect([curve.numbers.ymin, curve.numbers.ymax]).toEqual([0, 2000]);
-  expect(curve.shape.values[0]).toBeCloseTo(0.25, 2);
-  expect(curve.shape.values.at(-1)).toBeCloseTo(0.75, 2);
-  expect(ramp.numbers.rate).toBeGreaterThan(0.5);
-  expect(ramp.numbers.rate).toBeLessThan(2.5); // the stroke took about half a second or more
-  expect(p.blocks[1].numbers.time).toBe(1000);
-  await page.waitForTimeout(1100); // Chromium ignores a tap straight after a flick
-  await page.getByRole('button', { name: 'Paint again' }).tap();
-  await finger.drag({ x: 100, y: y(1) }, { x: 600, y: y(0) }, 10);
-  const q = await patch(page);
-  expect(Object.keys(q.blocks)).toHaveLength(3); // the same Ramp and Curve, repainted
-  expect(q.blocks[2].shape.values[0]).toBeCloseTo(1, 2);
-  await page.getByRole('button', { name: 'Undo' }).tap();
-  await page.getByRole('button', { name: 'Undo' }).tap();
-  expect(Object.keys((await patch(page)).blocks)).toHaveLength(1); // each stroke was one step
-});
-
 test('autosave survives closing, with undo history; files round-trip', async ({ page, context }) => {
   await add(page, 'Add');
   await add(page, 'Delay');

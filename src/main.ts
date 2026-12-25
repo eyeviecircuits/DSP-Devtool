@@ -9,7 +9,6 @@ import {
 import type { Saved } from './model/groups';
 import { mutate } from './model/mutate';
 import type { MutateOptions } from './model/mutate';
-import { painted } from './model/paint';
 import {
   blockName, canAdd, emptyPatch, fromFile, holds, parsePatch, portsOfGroup, removeBlock, removeCable, serialize, toFile, totalDelayBytes,
 } from './model/patch';
@@ -23,7 +22,6 @@ import { PatchCanvas, stampOf } from './ui/canvas';
 import type { Stamp, View } from './ui/canvas';
 import { CurveEditor } from './ui/curve-editor';
 import { Deck } from './ui/deck';
-import { Painter } from './ui/painter';
 import { Inspector, button, h } from './ui/inspector';
 import { bodyBox, portsOf } from './ui/geometry';
 import { drawSymbol, math } from './ui/symbols';
@@ -360,11 +358,6 @@ inspector.actions = (id) => {
   const copies = b?.type === 'group' ? [store.whole.blocks, ...Object.values(store.whole.groups).map((g) => g.blocks)]
     .flatMap((k) => Object.values(k)).filter((k) => k.group === b.group).length : 0;
   return {
-    paint: (block, input) => {
-      if (!player.playing) play.click(); // painting is done by ear
-      painter.open(block, input);
-    },
-    isPainted: (block, input) => !!painted(p, block, input),
     expose: store.path.length && b?.type !== 'gout' ? (block, input) => { store.commit(expose(store.base, block, input)); canvas.select({ kind: 'block', id: block }); } : null,
     group: (ids) => ask('Name this group', '', (title) => {
       try {
@@ -400,12 +393,6 @@ inspector.actions = (id) => {
     save: b?.type === 'group' && !inLibrary(store.whole, b.group!) ? (block) => { saveGroup(store.whole, store.base.blocks[block]!.group!); store.cancel(); inspector.show({ kind: 'block', id: block }); } : null,
   };
 };
-
-// --- Painting ---------------------------------------------------------------------
-
-const painter = new Painter($('paint'), store, () => canvas.colors);
-painter.place = (id, input) => canvas.roomBelow(id, input);
-painter.onDone = (made) => { canvas.light(made); canvas.showAll(made); };
 
 // --- Snapshots --------------------------------------------------------------------
 

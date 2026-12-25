@@ -128,28 +128,6 @@ export class PatchCanvas {
     this.setView({ x: (a.x0 + a.x1) / 2 - b.x * z, y: (a.y0 + a.y1) / 2 - b.y * z, z });
   }
 
-  /** A free place for a Curve and the Ramp to its left, below one of a block's inputs. */
-  roomBelow(id: number, input: string): Point {
-    const p = this.store.base;
-    const { tail } = findPort(p.blocks[id]!, input);
-    const others = blocksOf(p).map((b) => fullBox(p, b));
-    for (let step = 0; ; step++) {
-      const at = { x: snap(tail.x - 5 * GRID), y: snap(tail.y + 5 * GRID) + step * 2 * GRID };
-      const box = { x0: at.x - 14 * GRID, x1: at.x + 5 * GRID, y0: at.y - 3 * GRID, y1: at.y + 5 * GRID };
-      if (others.every((o) => box.x1 <= o.x0 || box.x0 >= o.x1 || box.y1 <= o.y0 || box.y0 >= o.y1)) return at;
-    }
-  }
-
-  /** Show the whole patch if any of these blocks is out of sight. */
-  showAll(ids: number[]) {
-    const a = this.clearArea();
-    const hidden = ids.some((id) => {
-      const s = this.toScreen(this.store.patch.blocks[id]!);
-      return s.x < a.x0 + 60 || s.x > a.x1 - 60 || s.y < a.y0 + 40 || s.y > a.y1 - 60;
-    });
-    if (hidden) this.fit();
-  }
-
   /** Slide a block out from under the bar if it covers it. */
   reveal(id: number) {
     const b = this.store.patch.blocks[id];
@@ -455,7 +433,7 @@ export class PatchCanvas {
         this.store.commit(join(this.store.base, a, hit.port));
       } else {
         this.armed = a && a.block === hit.port.block && a.input === hit.port.input ? null : hit.port;
-        // An open input also opens its number, ready to set or paint.
+        // An open input also opens its number, ready to set.
         if (this.armed?.input && !cableInto(this.store.patch, hit.port.block, this.armed.input)) this.select({ kind: 'block', id: hit.port.block, edit: this.armed.input });
       }
       return;

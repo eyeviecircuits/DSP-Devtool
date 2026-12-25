@@ -7,10 +7,11 @@ except where "Answers" below settles something it left open.
 - Make no taste decisions. If the spec and the answers don't cover one, ask.
 - Never loosen a test to make it pass.
 
-**Current stage: 4 (groups, snapshots, mutate, painting).**
+**Current stage: 4 (groups, snapshots, mutate).**
 
-The owner's guiding wish: usable and inspiring, painting with sound. The textbook look serves that, not
-the other way round.
+"Paint with sound" in the spec is not literal. It means less time in the weeds of DSP and more in an
+artistic mindset: creation and experimentation. A tool for drawing control strokes was built on the
+literal reading and removed at the owner's request; don't bring it back.
 
 ## Answers (settled by the owner)
 - New Delay: time 1, samples, no interpolation, float32, maximum 48,000 samples (187.5 KB).
@@ -76,14 +77,12 @@ the other way round.
   from -1 to 1, with a chance a/8 of flipping sign; a number at 0 moves by up to a. a/2 of the cables have
   one end moved. Each curve has chance a of bending by up to a/2 of its height. At least one of each kind
   switched on. Pots, unit switches and memory sizes are never touched. Out always keeps a cable.
-- Paint: a stroke on an input becomes a Ramp (rate = 1 / stroke time) and a drawn Curve. The range starts
-  at 0 to twice the present value, or 0 to 1.
 - The play strip shows whenever nothing is selected. One finger on empty canvas draws a selection box.
 
 ## Layout
-- `src/model/groups.ts` edits groups, `flatten.ts` removes them before running, `mutate.ts`, `paint.ts`.
+- `src/model/groups.ts` edits groups, `flatten.ts` removes them before running, `mutate.ts` makes random changes.
 - `src/store.ts`: inside a group, `patch` and `base` are its contents; `whole` is the complete patch.
-- `src/ui/deck.ts` is the play strip, `painter.ts` the painting surface.
+- `src/ui/deck.ts` is the play strip.
 - `dsp/primitives.h` holds each primitive once, for preview and export. `dsp/engine.c` runs a compiled patch.
 - `src/model/curve.ts` parses formulas and builds curve tables. `src/ui/curve-editor.ts` edits them.
 - `src/model/compile.ts` turns a patch into the engine's program. Its layout must match `engine_node` in `dsp/engine.h`.
