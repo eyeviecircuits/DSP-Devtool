@@ -1,6 +1,6 @@
 // The size of each symbol and where its inputs and output are, facing right.
 // Everything a cable can touch is on the grid, so level blocks give straight cables.
-import { BLOCK_DEFS, GRID, inputsOf, delayBytes, formatKB, isWarning, limitNotes, minDelay } from '../model/blocks';
+import { BLOCK_DEFS, GRID, inputsOf, mainInput, delayBytes, formatKB, isWarning, limitNotes, minDelay } from '../model/blocks';
 import type { Block, BlockType } from '../model/blocks';
 import { formatNumber } from '../model/decimal';
 import { cableInto } from '../model/patch';
@@ -12,8 +12,8 @@ export interface Box { x0: number; y0: number; x1: number; y1: number }
 /** A connection point. The tip touches the symbol; the tail, one grid step out, is what a finger grabs. */
 export interface Port { block: number; input: string | null; tip: Point; tail: Point; below: boolean }
 
-interface Shape { w0: number; w1: number; h: number; tip?: number; below?: { key: string; x: number }; rows?: number[] }
-// w0, w1: extent left and right of the centre. h: half height. tip: where lines meet a symbol smaller than its box.
+interface Shape { w0: number; w1: number; h: number; h1?: number; tip?: number; below?: { key: string; x: number }; rows?: number[] }
+// w0, w1: extent left and right of the centre. h: half height (h1: below the centre, if different). tip: where lines meet a symbol smaller than its box.
 const SHAPES: Record<Exclude<BlockType, 'group'>, Shape> = {
   gin: { w0: 22, w1: 22, h: 22, tip: 5 },
   gout: { w0: 22, w1: 22, h: 22, tip: 5 },
@@ -32,13 +32,24 @@ const SHAPES: Record<Exclude<BlockType, 'group'>, Shape> = {
   toggle: { w0: 22, w1: 22, h: 22 },
 };
 
-/** A group is a box wide enough for its name, with its inputs down one side. */
+/** A group is a big block: its name and live output on top, then a row for each input after the main one. */
+export const PIECE = { half: 110, top: 66, row: 44 };
 function shapeOf(b: Block): Shape {
   if (b.type !== 'group') return SHAPES[b.type];
-  const n = b.ports!.length;
-  const text = Math.max(b.title!.length * 9.5 + 20, n > 1 ? Math.max(...b.ports!.map((p) => p.label.length)) * 6.7 + b.title!.length * 9.5 + 34 : 0);
-  const half = Math.max(2, Math.ceil(text / 2 / GRID)) * GRID;
-  return { w0: half, w1: half, h: Math.max(1, n) * GRID, rows: b.ports!.map((_, i) => (2 * i - (n - 1)) * GRID) };
+  const main = mainInput(b);
+  let row = 0;
+  const rows = b.ports!.map((n) => (n.key === main ? 0 : ++row * PIECE.row));
+  return { w0: PIECE.half, w1: PIECE.half, h: PIECE.top, h1: GRID + row * PIECE.row, rows };
+}
+
+/** Where a group's sliders are. They run left to right even when it is flipped. */
+export function slidersOf(b: Block): { key: string; label: string; box: Box }[] {
+  if (b.type !== 'group') return [];
+  const { rows } = shapeOf(b);
+  return b.ports!.flatMap((n, i) => (n.slider ? [{
+    key: n.key, label: n.label,
+    box: { x0: b.x - PIECE.half + 14, x1: b.x + PIECE.half - 14, y0: b.y + rows![i]! - 17, y1: b.y + rows![i]! + 17 },
+  }] : []));
 }
 
 export function portsOf(b: Block): Port[] {
@@ -61,7 +72,7 @@ export const findPort = (b: Block, input: string | null) => portsOf(b).find((p) 
 export function bodyBox(b: Block): Box {
   const s = shapeOf(b);
   const [l, r] = b.flip ? [s.w1, s.w0] : [s.w0, s.w1];
-  return { x0: b.x - l, y0: b.y - s.h, x1: b.x + r, y1: b.y + s.h };
+  return { x0: b.x - l, y0: b.y - s.h, x1: b.x + r, y1: b.y + (s.h1 ?? s.h) };
 }
 
 /** Text beside a symbol. x and align are for a block facing right, and mirror when it is flipped. */
@@ -84,8 +95,9 @@ export function labelsOf(p: Patch, b: Block): Label[] {
   side.forEach((n, i) => {
     const y = (s.rows?.[i] ?? 0) - 11;
     const x = -(b.type === 'out' || b.type === 'gout' ? 24 : s.w0 + 5); // clear of y[n]
+    if (n.slider) return;
     if (b.type === 'ramp') out.push({ x, y, text: open('rate') ? `rate ${num('rate')} Hz` : 'rate Hz', align: 'right', tone: 'value' });
-    else if (open(n.key)) out.push({ x, y, text: b.type === 'compare' || (b.type === 'group' && b.ports!.length > 1) ? num(n.key) : `${n.label} ${num(n.key)}`, align: 'right', tone: 'value' });
+    else if (open(n.key)) out.push({ x, y, text: b.type === 'compare' || (b.type === 'group' && n.key !== mainInput(b)) ? num(n.key) : `${n.label} ${num(n.key)}`, align: 'right', tone: 'value' });
   });
 
   // The input from below, then the block's settings.
@@ -109,6 +121,7 @@ export function labelsOf(p: Patch, b: Block): Label[] {
     line(`${w.outside} ${shape.kind === 'points' ? w.join : shape.kind} ${num('size')}`);
     if (shape.kind === 'formula') line(shape.text);
   }
+  if (b.type === 'gin' && w.shown === 'slider') line(`slider, starts at ${num('start')}`);
   if (b.type === 'noise') line(`seed ${num('seed')}`);
   if (b.type === 'pot') line(formatNumber(p.pots[Number(w.index) - 1]!), 'value');
   if (b.type === 'toggle') line(String(p.toggles[Number(w.index) - 1]!), 'value');

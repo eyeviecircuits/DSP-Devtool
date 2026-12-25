@@ -1,5 +1,5 @@
 // The bar for the selected block or cable: every number, switch and limit.
-import { BLOCK_DEFS, inputsOf, delayBytes, formatKB, isWarning, limitNotes, numberProblem } from '../model/blocks';
+import { BLOCK_DEFS, inputsOf, mainInput, delayBytes, formatKB, isWarning, limitNotes, numberProblem } from '../model/blocks';
 import type { Block, BlockType, NumberDef } from '../model/blocks';
 import { digitAt, formatNumber, leadingPlace, parseNumber, stepAtPlace } from '../model/decimal';
 import { blockName, cableInto, flipBlock, removeBlock, removeCable, setRoute, setNumber, setPot, setSwitch, setToggle } from '../model/patch';
@@ -30,7 +30,8 @@ export function button(text: string, onTap: () => void, cls = ''): HTMLButtonEle
 
 /** Things the bar can ask for that reach beyond one block. */
 export interface BarActions {
-  expose: ((id: number, input: string) => void) | null; // only inside a group
+  expose: ((id: number, input: string, slider: boolean) => void) | null; // only inside a group
+  power: (id: number) => void;
   group: (ids: number[]) => void;
   duplicate: (ids: number[]) => void;
   mutate: (ids: number[]) => void;
@@ -74,7 +75,7 @@ export class Inspector {
     this.editing = null;
     this.keypad = false;
     const b = this.block();
-    const first = (s?.kind === 'block' && s.edit) || (b?.type === 'group' ? b.ports!.find((n) => !cableInto(this.store.patch, b.id, n.key))?.key : b && FIRST[b.type]);
+    const first = (s?.kind === 'block' && s.edit) || (b && b.type !== 'group' && FIRST[b.type]);
     if (b && first && !cableInto(this.store.patch, b.id, first)) this.edit(first);
     this.el.scrollLeft = 0;
     this.render();
@@ -169,15 +170,11 @@ export class Inspector {
   private renderBlock(p: Patch, b: Block) {
     const d = BLOCK_DEFS[b.type];
     const act = this.actions(b.id);
+    if (b.type === 'group') { this.renderGroup(p, b, act); return; }
     this.head(blockName(b),
       button('Flip', () => { this.flush(); this.store.commit(flipBlock(this.store.base, b.id)); }),
       ...(b.type === 'out' || b.type === 'gout' ? [] : [button('Duplicate', () => { this.flush(); act.duplicate([b.id]); })]),
       button('Delete block', () => { this.typed = null; this.store.commit(removeBlock(this.store.base, b.id)); }, 'delete'));
-    if (b.type === 'group') {
-      this.group('group', button('Open', () => act.open(b.id), 'strong'), button('Rename', () => act.rename(b.id)), button('Ungroup', () => act.ungroup(b.id)),
-        ...(act.separate ? [button('Make separate', () => act.separate!(b.id))] : []),
-        ...(act.save ? [button('Save to library', () => act.save!(b.id))] : []));
-    }
     if (b.type === 'gin') this.group('name', button(b.title!, () => act.rename(b.id), 'plain'));
     if (b.type === 'curve') this.group('shape', button('Edit shape', () => this.onShape()));
     // The main number and the switches first. Other inputs, often plugged in, come last.
@@ -205,6 +202,53 @@ export class Inspector {
 
   private group(caption: string, ...kids: HTMLElement[]) {
     this.el.append(h('div', 'group', h('div', 'caption', caption), h('div', 'row', ...kids)));
+  }
+
+  /** A big block: what you play with first, the workings last. */
+  private renderGroup(p: Patch, b: Block, act: BarActions) {
+    this.head(b.title!,
+      button('Look inside', () => act.open(b.id), 'strong'),
+      button(b.off ? 'Turn on' : 'Turn off', () => act.power(b.id)),
+      button('Duplicate', () => act.duplicate([b.id])),
+      button('Delete block', () => this.store.commit(removeBlock(this.store.base, b.id)), 'delete'));
+    for (const n of b.ports!) {
+      const cable = cableInto(p, b.id, n.key);
+      if (!n.slider) { if (n.key !== mainInput(b)) this.numberField(p, b, n, cable?.id ?? null); continue; }
+      if (cable) {
+        this.group(n.label, h('div', 'turned', `turned by ${blockName(p.blocks[cable.from]!)}`),
+          button('Unplug', () => this.store.commit(removeCable(this.store.base, cable.id))));
+      } else this.group(n.label, this.fader(b.id, n.key));
+    }
+    this.group('this block', button('Rename', () => act.rename(b.id)), button('Flip', () => this.store.commit(flipBlock(this.store.base, b.id))),
+      button('Ungroup', () => act.ungroup(b.id)),
+      ...(act.separate ? [button('Make separate', () => act.separate!(b.id))] : []),
+      ...(act.save ? [button('Save as mine', () => act.save!(b.id))] : []));
+  }
+
+  private fader(id: number, key: string): HTMLElement {
+    const bar = h('div', 'fader');
+    const show = () => {
+      const v = this.store.patch.blocks[id]?.numbers[key] ?? 0;
+      bar.style.setProperty('--at', `${v * 100}%`);
+      bar.textContent = String(Math.round(v * 100));
+    };
+    show();
+    const before = this.refresh;
+    this.refresh = () => { before?.(); show(); };
+    bar.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      bar.setPointerCapture(e.pointerId);
+      const set = (m: PointerEvent) => {
+        if (!bar.isConnected) return;
+        const r = bar.getBoundingClientRect();
+        this.store.preview(setNumber(this.store.base, id, key, Math.round(Math.min(1, Math.max(0, (m.clientX - r.left) / r.width)) * 1000) / 1000));
+      };
+      set(e);
+      bar.addEventListener('pointermove', set);
+      bar.addEventListener('pointerup', () => this.store.commit(this.store.patch), { once: true });
+      bar.addEventListener('pointercancel', () => this.store.cancel(), { once: true });
+    });
+    return bar;
   }
 
   private commitSwitch(b: Block, key: string, v: string) {
@@ -240,7 +284,7 @@ export class Inspector {
     if (active) kids.push(this.digits(f, value));
     const act = this.actions(b.id);
     if (active && cable === null && act.expose && inputsOf(b).some((k) => k.key === n.key)) {
-      kids.push(button('Make input', () => { this.flush(); act.expose!(b.id, n.key); }));
+      kids.push(button('Make slider', () => { this.flush(); act.expose!(b.id, n.key, true); }), button('Make input', () => { this.flush(); act.expose!(b.id, n.key, false); }));
     }
     if (cable !== null) kids.push(button('Unplug', () => { this.flush(); this.store.commit(removeCable(this.store.base, cable)); }));
     const from = cable === null ? '' : ` < ${blockName(p.blocks[p.cables[cable]!.from]!)}, unplugged value:`;

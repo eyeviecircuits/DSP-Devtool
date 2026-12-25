@@ -1,11 +1,13 @@
 // Random changes. It has no idea of what sounds good.
-import { BLOCK_DEFS, inputsOf, numberProblem } from './blocks';
+import { BLOCK_DEFS, inputsOf, mainInput, numberProblem } from './blocks';
 import type { Block, CurveShape } from './blocks';
 import { formulaProblem } from './curve';
+import { EFFECTS, MOVERS, nameOf } from './effects';
+import { settle, swapGroup } from './groups';
 import { blocksOf, cableInto, cablesOf, connect, removeCable, setNumber, setShape } from './patch';
 import type { Patch } from './patch';
 
-export interface MutateOptions { amount: number; numbers: boolean; cables: boolean; curves: boolean }
+export interface MutateOptions { amount: number; numbers: boolean; effects?: boolean; cables: boolean; curves: boolean }
 
 /** The largest factor a number is multiplied or divided by: 1 at 0%, 4 at 50%, 16 at 100%. */
 export const maxFactor = (amount: number) => 16 ** amount;
@@ -16,7 +18,12 @@ export function describeAmount(p: Patch, o: MutateOptions): string {
   const factor = maxFactor(o.amount).toFixed(1);
   const each = o.amount >= 0.95 ? 'all' : `1 in ${Math.round(1 / o.amount * 10) / 10}`;
   const parts: string[] = [];
-  if (o.numbers) parts.push(`${each} numbers, up to x${factor} or /${factor}`);
+  const blocks = blocksOf(p);
+  if (o.numbers) {
+    if (blocks.some((b) => b.ports?.some((n) => n.slider))) parts.push(`${each} sliders, by up to ${Math.round(o.amount * 100)}`);
+    if (!blocks.length || blocks.some((b) => b.type !== 'group' && inputsOf(b).some((n) => matters(b, n.key)))) parts.push(`${each} numbers, up to x${factor} or /${factor}`);
+  }
+  if (o.effects) parts.push(`${each} effects swapped`);
   if (o.cables) parts.push(`${Math.min(cablesOf(p).length, cableCount(o.amount, cablesOf(p).length))} of ${cablesOf(p).length} cables`);
   if (o.curves) parts.push(`${each} curves, by up to ${Math.round(o.amount * 50)}%`);
   return parts.join('; ') || 'nothing is switched on';
@@ -38,14 +45,24 @@ export function mutate(p: Patch, o: MutateOptions, only?: Set<number>, random: (
   if (o.numbers) {
     const all = blocksOf(p).filter(mine).flatMap((b) => {
       const own = inputsOf(b).filter((n) => !cableInto(p, b.id, n.key) && matters(b, n.key));
-      return [...own.map((n) => [b.id, n.key] as const), ...(b.type === 'noise' ? [[b.id, 'seed'] as const] : [])];
+      return [...own.map((n) => [b.id, n.key, !!n.slider] as const), ...(b.type === 'noise' ? [[b.id, 'seed', false] as const] : [])];
     });
-    for (const [id, key] of some(all)) {
+    for (const [id, key, slider] of some(all)) {
       const b = p.blocks[id]!;
-      const v = key === 'seed' ? Math.floor(random() * 2 ** 32) : nudge(b.numbers[key]!);
+      const v = key === 'seed' ? Math.floor(random() * 2 ** 32)
+        : slider ? Math.round(Math.min(1, Math.max(0, b.numbers[key]! + swing() * amount)) * 1000) / 1000 : nudge(b.numbers[key]!);
       if (numberProblem(b, key, v)) continue;
       p = setNumber(p, id, key, v);
       changed.add(id);
+    }
+  }
+
+  if (o.effects) {
+    for (const b of some(blocksOf(p).filter((k) => mine(k) && k.type === 'group'))) {
+      const s = pick((mainInput(b) ? EFFECTS : MOVERS).filter((k) => nameOf(k) !== b.title));
+      const made = swapGroup(p, b.id, s);
+      p = settle(made.patch);
+      changed.add(made.id);
     }
   }
 
@@ -79,11 +96,11 @@ export function mutate(p: Patch, o: MutateOptions, only?: Set<number>, random: (
       changed.add(b.id);
     }
   }
-  return { patch: p, changed: [...changed] };
+  return { patch: p, changed: [...changed].filter((id) => p.blocks[id]) };
 }
 
 /** Numbers that would do nothing are left alone: the signal of an unconnected effect, a reset, a trigger. */
-const matters = (b: Block, key: string) => !(key === 'signal' || key === 'reset' || key === 'trigger' || (b.type === 'multiply' && key === 'a'));
+const matters = (b: Block, key: string) => !(key === 'signal' || (b.type === 'group' && key === mainInput(b)) || key === 'reset' || key === 'trigger' || (b.type === 'multiply' && key === 'a'));
 
 function bend(b: Block, amount: number, swing: () => number, random: () => number): CurveShape | null {
   const clamp = (v: number) => Math.round(Math.min(1, Math.max(0, v)) * 1e5) / 1e5;

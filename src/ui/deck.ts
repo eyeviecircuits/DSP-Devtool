@@ -17,7 +17,7 @@ export interface DeckActions {
 }
 
 export class Deck {
-  private o: MutateOptions = { amount: 0.3, numbers: true, cables: false, curves: true };
+  private o: MutateOptions = { amount: 0.3, numbers: true, effects: false, cables: false, curves: false };
   private fingers = 0;
   private refresh: (() => void)[] = [];
 
@@ -58,14 +58,14 @@ export class Deck {
       caption.textContent = describeAmount(this.store.patch, this.o);
     };
     this.hold(bar, (at) => { this.o.amount = Math.max(0.01, Math.round(at * 100) / 100); show(); }, save);
-    const part = (key: 'numbers' | 'cables' | 'curves') => {
-      const b = button(key, () => { this.o[key] = !this.o[key]; save(); this.render(); }, this.o[key] ? 'on' : '');
+    const part = (key: 'numbers' | 'effects' | 'cables' | 'curves') => {
+      const b = button(key === 'numbers' ? 'sliders' : key, () => { this.o[key] = !this.o[key]; save(); this.render(); }, this.o[key] ? 'on' : '');
       b.setAttribute('aria-pressed', String(this.o[key]));
       return b;
     };
     show();
     return h('div', 'group', caption, h('div', 'row',
-      button('Mutate', () => this.act.mutate(this.o), 'strong'), bar, h('div', 'choices', part('numbers'), part('cables'), part('curves'))));
+      button('Mutate', () => this.act.mutate(this.o), 'strong'), bar, h('div', 'choices', part('numbers'), part('effects'), part('cables'), part('curves'))));
   }
 
   private controls(): HTMLElement[] {

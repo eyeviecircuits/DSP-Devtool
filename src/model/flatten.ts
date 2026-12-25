@@ -1,5 +1,5 @@
 // Replaces every copy of a group with its contents, leaving only blocks the engine knows.
-import { inputsOf, newBlock } from './blocks';
+import { inputsOf, mainInput, newBlock } from './blocks';
 import type { Block } from './blocks';
 import type { Cable, Patch } from './patch';
 
@@ -77,6 +77,7 @@ export function flatten(p: Patch, book = new IdBook()): Flat {
     busy.add(path);
     let s: Source = { value: 0 };
     if (b.type === 'gin') s = input(at.parent!, at.copy!, `i${b.id}`);
+    else if (b.off) { const main = mainInput(b); if (main) s = input(at, b, main); }
     else {
       const inner = inside(at, b);
       const end = Object.values(inner.blocks).find((k) => k.type === 'gout');

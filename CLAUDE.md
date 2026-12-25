@@ -4,10 +4,11 @@ Read `SPEC.md` first. It is the owner's spec, word for word, and it wins over th
 except where "Answers" below settles something it left open.
 
 - Build one stage at a time. Stop after each and wait to be told to continue.
-- Make no taste decisions. If the spec and the answers don't cover one, ask.
+- Taste decisions belong to the owner. If the spec and the answers don't cover one, ask. The exception
+  is the inside of the effects in `src/model/effects.ts`, which the owner asked for as starting points.
 - Never loosen a test to make it pass.
 
-**Current stage: 4 (groups, snapshots, mutate).**
+**Current stage: 4 (groups, snapshots, mutate), plus ready-made effects.**
 
 "Paint with sound" in the spec is not literal. It means less time in the weeds of DSP and more in an
 artistic mindset: creation and experimentation. A tool for drawing control strokes was built on the
@@ -28,6 +29,8 @@ literal reading and removed at the owner's request; don't bring it back.
   point shapes it is the edges of the drawing area.
 - Smooth-joined curve points never overshoot the points on either side.
 - Waveforms use one scale on every cable: 1.0 is always the same height.
+- The spec's "never effects" rule is relaxed: the app ships standard effects as big blocks, openable down to
+  the textbook schematic and fully editable, and the owner can add their own. The app opens to this view.
 - Stage 4's decisions, mutate's amount included, were left to Claude. What was chosen is below.
 - Ask decisions as individual question boxes, each with a suggested answer.
 - Look: DSP textbook schematic. Symbols, right-angled cables, arrowheads, branch dots, and a small
@@ -65,22 +68,30 @@ literal reading and removed at the owner's request; don't bring it back.
 
 - A block dropped on a cable turns to face the way the cable runs. A block already wired at its first
   input or its output only moves.
-- File version 4 added groups. Version 3 added drawn and formula curves. In version 2, x and y became a symbol's centre, plus `flip` and an optional cable `route`. Version 1 is
+- File version 5 added sliders and switching groups off. Version 4 added groups. Version 3 added drawn and formula curves. In version 2, x and y became a symbol's centre, plus `flip` and an optional cable `route`. Version 1 is
   upgraded on open, autosaved undo history included.
 
-- Groups: contents are shared by all copies in a patch, each copy has its own input numbers and state.
-  "Make separate" gives a copy its own contents. A group has one output. Its inputs are Input blocks
-  inside it. Patches carry their groups; the library is on the device and keeps its own versions.
+- An effect is a group. Each one placed or duplicated has contents of its own. (Patches saved earlier may
+  hold copies that share contents; "Make separate" splits them.) A group has one output. Its inputs are
+  Input blocks inside it, shown outside as a cable input or as a slider.
+- Sliders always run 0 to 1, so pots, lfo, follow and random can turn any of them. A Curve inside the
+  effect turns that into real units. The first input that isn't a slider carries the sound.
+- Switching a group off passes its main input straight through; its insides keep running.
+- Tapping an effect adds it before Out. Dropping one on another swaps it, matching sliders by name.
+- Patches carry their groups; the library of the owner's own blocks is on the device.
 - A loop outside a group is marked only if the group passes sound through within one sample.
 - Snapshots: any number, kept on the device, not in patch files. Returning to one is undoable.
 - Mutate at amount a (0 to 1): each number has chance a of being multiplied by 16^(a*r), r evenly spread
   from -1 to 1, with a chance a/8 of flipping sign; a number at 0 moves by up to a. a/2 of the cables have
   one end moved. Each curve has chance a of bending by up to a/2 of its height. At least one of each kind
-  switched on. Pots, unit switches and memory sizes are never touched. Out always keeps a cable.
+  switched on. Sliders move by up to a instead, and the "effects" switch (off at first) swaps blocks for
+  others. Pots, unit switches and memory sizes are never touched. Out always keeps a cable.
 - The play strip shows whenever nothing is selected. One finger on empty canvas draws a selection box.
 
 ## Layout
 - `src/model/groups.ts` edits groups, `flatten.ts` removes them before running, `mutate.ts` makes random changes.
+- `src/model/effects.ts` builds the standard effects from the primitives. `tests/unit/effects.test.ts` checks
+  loudness, every slider at both ends, and that off means a plain wire.
 - `src/store.ts`: inside a group, `patch` and `base` are its contents; `whole` is the complete patch.
 - `src/ui/deck.ts` is the play strip.
 - `dsp/primitives.h` holds each primitive once, for preview and export. `dsp/engine.c` runs a compiled patch.

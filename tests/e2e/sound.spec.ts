@@ -21,6 +21,7 @@ const steady = (v: number) => wav(48000, 1, 4800, () => v);
 const load = (page: Page, name: string, buffer: Buffer) => page.locator('#wav-picker').setInputFiles({ name, mimeType: 'audio/wav', buffer });
 /** Build a patch directly: this file tests sound, touch.spec.ts tests touch. */
 async function setPatch(page: Page, blocks: [string, Record<string, number>?][], cables: [number, number, string, boolean?][]) {
+  await page.locator('#palette').getByRole('button', { name: 'parts' }).tap();
   for (const [type] of blocks) await page.locator('#palette').getByRole('button', { name: type, exact: true }).tap();
   await page.evaluate(([bs, cs]) => {
     const { store } = (window as any).patcher;

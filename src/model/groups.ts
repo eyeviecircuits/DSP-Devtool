@@ -1,6 +1,6 @@
 // Making, editing and placing groups. A group's contents are shared by all its copies in the
 // patch; each copy has its own input numbers and, once running, its own state.
-import { BLOCK_DEFS, inputsOf, newBlock, snap } from './blocks';
+import { BLOCK_DEFS, inputsOf, mainInput, newBlock, snap } from './blocks';
 import type { Block } from './blocks';
 import {
   blocksOf, cableInto, cablesOf, clearStaleMarks, freshName, groupsInside, holds, innerFirst, markLoops, nextId, portsOfGroup,
@@ -218,12 +218,15 @@ export function duplicateBlocks(p: Patch, ids: number[]): { patch: Patch; ids: n
     became.set(id, next);
     blocks[next] = { ...b, id: next++, x: b.x + 44, y: b.y + 66, ...(b.type === 'gin' ? { title: freshName({ blocks }, b.title!) } : {}) };
   }
+  // A copied group is a block of its own, so changing one doesn't change the other.
+  let own: Patch = { ...p, blocks };
+  for (const id of became.values()) if (own.blocks[id]!.type === 'group') own = makeSeparate(own, id);
   const cables = { ...p.cables };
   let cable = nextId(p.cables);
   for (const c of cablesOf(p)) {
     if (became.has(c.from) && became.has(c.to)) cables[cable] = { id: cable++, from: became.get(c.from)!, to: became.get(c.to)!, input: c.input, loopDelay: c.loopDelay };
   }
-  return { patch: { ...p, blocks, cables }, ids: [...became.values()] };
+  return { patch: { ...own, cables }, ids: [...became.values()] };
 }
 
 export const renameGroup = (p: Patch, group: number, name: string): Patch =>
@@ -252,6 +255,58 @@ export function expose(view: Patch, id: number, input: string): Patch {
   };
 }
 
+/** Bring a number out as a slider that covers 0 to twice its present value. */
+export function exposeSlider(view: Patch, id: number, input: string): Patch {
+  const b = view.blocks[id]!;
+  const now = b.numbers[input]!;
+  const pin = nextId(view.blocks);
+  const knob = newBlock(pin, 'gin', b.x - 352, b.y + 110);
+  knob.title = freshName(view, inputsOf(b).find((n) => n.key === input)!.label);
+  knob.numbers.start = now ? 0.5 : 0;
+  knob.switches.shown = 'slider';
+  const range = newBlock(pin + 1, 'curve', b.x - 176, b.y + 110);
+  range.shape = { kind: 'formula', text: `${Number((now ? 2 * now : 1).toPrecision(6))}*x` };
+  Object.assign(range.numbers, { xmin: 0, ymin: Math.min(0, 2 * now), ymax: Math.max(0, 2 * now) || 1, size: 256 });
+  range.switches.outside = 'hold';
+  const c = nextId(view.cables);
+  return {
+    ...view, blocks: { ...view.blocks, [pin]: knob, [pin + 1]: range },
+    cables: {
+      ...view.cables,
+      [c]: { id: c, from: pin, to: pin + 1, input: 'signal', loopDelay: false },
+      [c + 1]: { id: c + 1, from: pin + 1, to: id, input, loopDelay: false },
+    },
+  };
+}
+
+/** Put one group in another's place, keeping the cables. Inputs are matched by name, then in order. */
+export function swapGroup(p: Patch, old: number, s: Saved): { patch: Patch; id: number } {
+  const was = p.blocks[old]!;
+  const brought = bringIn(p, s, true);
+  const g = brought.patch.groups[brought.group]!;
+  const ports = portsOfGroup(g);
+  const numbers = Object.fromEntries(ports.map((n) => [n.key, n.start]));
+  const match = new Map<string, string>();
+  const main = [mainInput(was), ports.find((n) => !n.slider)?.key];
+  if (main[0] && main[1]) match.set(main[0], main[1]);
+  for (const n of was.ports!) {
+    const same = ports.find((q) => q.label === n.label && !!q.slider === !!n.slider);
+    if (same && !match.has(n.key)) match.set(n.key, same.key);
+  }
+  const id = nextId(p.blocks);
+  const blocks = { ...brought.patch.blocks };
+  delete blocks[old];
+  blocks[id] = { ...newBlock(id, 'group', was.x, was.y), flip: was.flip, group: brought.group, title: g.name, ports, numbers };
+  const cables: Patch['cables'] = {};
+  for (const c of cablesOf(p)) {
+    const to = c.to === old ? match.get(c.input) : c.input;
+    if (to === undefined) continue;
+    const { route: _route, ...rest } = c;
+    cables[c.id] = c.from === old || c.to === old ? { ...rest, from: c.from === old ? id : c.from, to: c.to === old ? id : c.to, input: to } : c;
+  }
+  return { patch: { ...brought.patch, blocks, cables }, id };
+}
+
 // --- The library ----------------------------------------------------------------
 
 /** A saved group with everything inside it, independent of any patch. */
@@ -271,9 +326,11 @@ export function sameness(s: Saved): string {
   return of(s.group);
 }
 
-/** Bring a saved group into a patch, reusing one that is already there if it is identical. */
-export function bringIn(p: Patch, s: Saved): { patch: Patch; group: number } {
-  const wanted = sameness(s);
+/**
+ * Bring a saved group into a patch, reusing one that is already there if it is
+ * identical, unless it should have contents of its own. */
+export function bringIn(p: Patch, s: Saved, own = false): { patch: Patch; group: number } {
+  const wanted = own ? '' : sameness(s);
   for (const g of Object.values(p.groups)) if (sameness({ group: g.id, groups: p.groups }) === wanted) return { patch: p, group: g.id };
   const became = new Map<number, number>();
   const groups = { ...p.groups };

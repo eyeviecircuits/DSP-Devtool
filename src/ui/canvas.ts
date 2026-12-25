@@ -2,15 +2,15 @@
 import { GRID, newBlock, snap } from '../model/blocks';
 import type { Block, BlockType } from '../model/blocks';
 import {
-  addBlock, blockName, blocksOf, cableInto, cablesOf, connect, flipBlock, insertInto, moveBlock, removeCable, seriesInput, setRoute,
+  addBlock, blockName, blocksOf, cableInto, cablesOf, connect, flipBlock, insertInto, moveBlock, removeCable, seriesInput, setNumber, setRoute, switchGroup,
 } from '../model/patch';
 import type { Cable, Patch } from '../model/patch';
 import type { Store } from '../store';
-import { bodyBox, findPort, fullBox, patchBox, portsOf } from './geometry';
+import { bodyBox, findPort, fullBox, patchBox, portsOf, slidersOf } from './geometry';
 import type { Box, Point, Port } from './geometry';
 import { findBranches, moveSegment, nearestSegment, routeAll } from './routing';
 import type { Branches, Route } from './routing';
-import { MONO, arrow, drawExtras, drawSymbol, math } from './symbols';
+import { MONO, arrow, drawExtras, drawPiece, drawSymbol, math } from './symbols';
 
 const TOUCH = 22; // half of a 44 pt target
 const SLOP = 8; // movement before a press becomes a drag
@@ -24,10 +24,10 @@ const ONTO = 16; // how close a block's centre must be to a cable to join it, in
 export interface View { x: number; y: number; z: number }
 export type Selection = { kind: 'block'; id: number; edit?: string } | { kind: 'blocks'; ids: number[] } | { kind: 'cable'; id: number } | null;
 
-type Hit = { kind: 'port'; port: Port } | { kind: 'block'; id: number } | { kind: 'cable'; id: number; segment: number; distance: number } | { kind: 'none' };
+type Hit = { kind: 'port'; port: Port } | { kind: 'block'; id: number } | { kind: 'slider'; id: number; key: string; box: Box } | { kind: 'switch'; id: number } | { kind: 'cable'; id: number; segment: number; distance: number } | { kind: 'none' };
 
 /** Something the palette can place: a plain block, or a copy of a saved group. */
-export interface Stamp { sample: Block; add: (p: Patch, x: number, y: number) => { patch: Patch; id: number } }
+export interface Stamp { sample: Block; swap?: (p: Patch, old: number) => { patch: Patch; id: number }; add: (p: Patch, x: number, y: number) => { patch: Patch; id: number } }
 export const stampOf = (type: BlockType): Stamp => ({ sample: newBlock(0, type, 0, 0), add: (p, x, y) => addBlock(p, type, x, y) });
 
 /** A cable that a dragged block would join, and which way that part of it runs. */
@@ -37,6 +37,7 @@ type Gesture =
   | { kind: 'idle' }
   | { kind: 'press'; id: number; at: Point; hit: Hit }
   | { kind: 'move'; id: number; at: Point; block: Block; others: Block[] }
+  | { kind: 'slider'; id: number; block: number; key: string; box: Box }
   | { kind: 'box'; id: number; from: Point; to: Point }
   | { kind: 'segment'; id: number; cable: number; turns: number[]; segment: number }
   | { kind: 'cable'; id: number; to: Point; source: Port; base: Patch; target: Port | null }
@@ -64,6 +65,7 @@ export class PatchCanvas {
   private armed: Port | null = null; // tapped port waiting for its partner
   private ghost: { stamp: Stamp; at: Point } | null = null;
   private splice: Splice | null = null;
+  private swap: number | null = null; // a group the dragged one would take the place of
   private routes = new Map<number, Route>();
   private routed = '';
   private branches: Branches = { dots: [], together: new Map() };
@@ -71,14 +73,14 @@ export class PatchCanvas {
   scope: (id: number) => Float32Array | undefined = () => undefined;
   scopeHead: () => number = () => 0;
   private queued = false;
-  colors = { bg: '', grid: '', line: '', dim: '', accent: '', wave: '' };
+  colors = { bg: '', grid: '', line: '', dim: '', accent: '', wave: '', fill: '' };
   onColors: () => void = () => {};
 
   constructor(private el: HTMLCanvasElement, private store: Store) {
     this.ctx = el.getContext('2d', { alpha: false })!;
     store.subscribe((e) => {
       // If the patch changed under a gesture (undo, delete), that gesture no longer applies.
-      if (e === 'commit' && ['press', 'move', 'cable', 'segment'].includes(this.gesture.kind)) this.gesture = { kind: 'spent' };
+      if (e === 'commit' && ['press', 'move', 'cable', 'segment', 'slider'].includes(this.gesture.kind)) this.gesture = { kind: 'spent' };
       if (this.armed && !store.patch.blocks[this.armed.block]) this.armed = null;
       this.route(e === 'preview' && this.gesture.kind === 'move' ? new Set([this.gesture.block, ...this.gesture.others].map((b) => b.id)) : undefined);
       this.redraw();
@@ -126,6 +128,18 @@ export class PatchCanvas {
     const a = this.clearArea();
     const z = Math.max(this.view.z, 0.8);
     this.setView({ x: (a.x0 + a.x1) / 2 - b.x * z, y: (a.y0 + a.y1) / 2 - b.y * z, z });
+  }
+
+  /** Show the whole patch if any of these blocks is out of sight. */
+  keepInView(ids: number[]) {
+    const a = this.clearArea();
+    const p = this.store.patch;
+    const hidden = ids.some((id) => {
+      const k = bodyBox(p.blocks[id]!);
+      const [u, w] = [this.toScreen({ x: k.x0, y: k.y0 }), this.toScreen({ x: k.x1, y: k.y1 })];
+      return u.x < a.x0 || w.x > a.x1 || u.y < a.y0 || w.y > a.y1;
+    });
+    if (hidden) this.fit();
   }
 
   /** Slide a block out from under the bar if it covers it. */
@@ -179,15 +193,18 @@ export class PatchCanvas {
   setGhost(stamp: Stamp | null, at: Point = { x: 0, y: 0 }) {
     this.ghost = stamp ? { stamp, at } : null;
     const w = this.toWorld(at);
-    this.splice = stamp ? this.findSplice({ ...stamp.sample, x: w.x, y: w.y }) : null;
+    const under = stamp?.swap ? this.blockAt(at) : null;
+    this.swap = under?.type === 'group' ? under.id : null;
+    this.splice = stamp && !this.swap ? this.findSplice({ ...stamp.sample, x: w.x, y: w.y }) : null;
     this.redraw();
   }
 
   dropGhost() {
     if (!this.ghost) return;
     const { stamp, at } = this.ghost;
-    const { splice } = this;
-    this.ghost = this.splice = null;
+    const { splice, swap } = this;
+    this.ghost = this.splice = this.swap = null;
+    if (swap && stamp.swap) { this.store.commit(stamp.swap(this.store.base, swap).patch); return; }
     const w = this.toWorld(at);
     const { patch, id } = stamp.add(this.store.base, snap(w.x), snap(w.y));
     this.store.commit(this.joinCable(patch, id, splice));
@@ -264,7 +281,17 @@ export class PatchCanvas {
 
   private hit(at: Point): Hit {
     const on = this.blockAt(at);
-    if (on) return { kind: 'block', id: on.id };
+    if (on) {
+      // Too small to aim at when zoomed far out.
+      if (on.type === 'group' && this.view.z >= 0.45) {
+        const w = this.toWorld(at);
+        const k = bodyBox(on);
+        if (w.x > k.x1 - 44 && w.y < k.y0 + 44) return { kind: 'switch', id: on.id };
+        const s = slidersOf(on).find(({ box }) => w.x >= box.x0 - 8 && w.x <= box.x1 + 8 && w.y >= box.y0 - 5 && w.y <= box.y1 + 5);
+        if (s && !cableInto(this.store.patch, on.id, s.key)) return { kind: 'slider', id: on.id, key: s.key, box: s.box };
+      }
+      return { kind: 'block', id: on.id };
+    }
     const port = this.nearestPort(at, () => true, TOUCH);
     if (port) return { kind: 'port', port };
     const p = this.store.patch;
@@ -355,6 +382,9 @@ export class PatchCanvas {
       const [x, y] = [snap(g.block.x + (at.x - g.at.x) / z), snap(g.block.y + (at.y - g.at.y) / z)];
       this.store.preview([g.block, ...g.others].reduce((p, b) => moveBlock(p, b.id, b.x + x - g.block.x, b.y + y - g.block.y), this.store.base));
       this.splice = g.others.length ? null : this.findSplice(this.store.patch.blocks[g.block.id]!);
+    } else if (g.kind === 'slider' && g.id === e.pointerId) {
+      const v = Math.min(1, Math.max(0, (this.toWorld(at).x - g.box.x0) / (g.box.x1 - g.box.x0)));
+      this.store.preview(setNumber(this.store.base, g.block, g.key, Math.round(v * 1000) / 1000));
     } else if (g.kind === 'box' && g.id === e.pointerId) {
       g.to = this.toWorld(at);
       this.redraw();
@@ -370,7 +400,8 @@ export class PatchCanvas {
 
   private startDrag(at: Point, hit: Hit, id: number): Gesture {
     this.armed = null;
-    if (hit.kind === 'block') {
+    if (hit.kind === 'slider') return { kind: 'slider', id, block: hit.id, key: hit.key, box: hit.box };
+    if (hit.kind === 'block' || hit.kind === 'switch') {
       const s = this.selection;
       const others = s?.kind === 'blocks' && s.ids.includes(hit.id) ? s.ids.filter((k) => k !== hit.id).map((k) => this.store.base.blocks[k]!) : [];
       return { kind: 'move', id, at, block: this.store.base.blocks[hit.id]!, others };
@@ -395,7 +426,7 @@ export class PatchCanvas {
       const { splice } = this;
       this.splice = null;
       this.store.commit(this.joinCable(this.store.patch, g.block.id, splice));
-    } else if (g.kind === 'segment') this.store.commit(this.store.patch);
+    } else if (g.kind === 'segment' || g.kind === 'slider') this.store.commit(this.store.patch);
     else if (g.kind === 'box') this.pickInside(g.from, g.to);
     else if (g.kind === 'cable') this.store.commit(g.target ? join(g.base, g.source, g.target) : g.base);
     this.redraw();
@@ -439,6 +470,8 @@ export class PatchCanvas {
       return;
     }
     this.armed = null;
+    if (hit.kind === 'switch') { this.store.commit(switchGroup(this.store.base, hit.id)); return; }
+    if (hit.kind === 'slider') { this.select({ kind: 'block', id: hit.id, edit: hit.key }); return; }
     if (hit.kind === 'block') {
       const again = this.selection?.kind === 'block' && this.selection.id === hit.id;
       if (again && this.store.patch.blocks[hit.id]!.type === 'group') this.onOpen(hit.id);
@@ -556,7 +589,18 @@ export class PatchCanvas {
       const picked = s?.kind === 'block' ? s.id === b.id : s?.kind === 'blocks' && s.ids.includes(b.id);
       this.drawGlow(b);
       drawExtras(ctx, p, b, c, thin, used, v.z >= 0.35);
-      drawSymbol(ctx, p, b, c, picked ? thin * 1.9 : thin, picked || this.alerts.has(b.id) ? c.accent : c.line);
+      const [width, color] = [picked ? thin * 1.9 : thin, picked || this.alerts.has(b.id) || this.swap === b.id ? c.accent : c.line];
+      if (b.type === 'group') {
+        drawPiece(ctx, b, c, width, color, {
+          rows: this.scope(b.id), head: this.scopeHead(), legible: v.z >= 0.35,
+          turned: (key) => {
+            const from = cableInto(p, b.id, key)?.from;
+            if (from === undefined) return undefined;
+            const rows = this.scope(from);
+            return rows ? rows[((this.scopeHead() - 1 + rows.length / 2) % (rows.length / 2)) * 2 + 1]! : 0;
+          },
+        });
+      } else drawSymbol(ctx, p, b, c, width, color);
       const alert = this.alerts.get(b.id);
       if (alert) this.tag({ x: b.x, y: bodyBox(b).y0 - 40 }, alert, c.accent);
     }
@@ -591,11 +635,11 @@ export class PatchCanvas {
       const at = this.toWorld(this.ghost.at);
       const b = { ...this.ghost.stamp.sample, x: snap(at.x), y: snap(at.y) };
       if (this.splice) b.flip = this.splice.left;
-      drawSymbol(ctx, p, b, c, thin, c.accent);
+      if (!this.swap) drawSymbol(ctx, p, b, c, thin, c.accent);
     }
-    if (this.splice) {
+    if (this.splice || this.swap) {
       const at = this.ghost?.at ?? (g.kind === 'move' ? this.pointers.get(g.id) : undefined);
-      if (at) this.tag(this.toWorld({ x: at.x, y: at.y - 70 }), 'place in series', c.accent);
+      if (at) this.tag(this.toWorld({ x: at.x, y: at.y - (this.ghost?.stamp.sample.type === 'group' && !this.swap ? 100 * this.view.z + 24 : 70) }), this.swap ? `swap for ${this.ghost!.stamp.sample.title}` : 'place in series', c.accent);
     }
     this.drawMs = performance.now() - t0;
   }

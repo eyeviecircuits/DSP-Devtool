@@ -1,5 +1,5 @@
 // The patch and every edit that can be made to it. Patches are never mutated.
-import { BLOCK_DEFS, inputsOf, delayBytes, newBlock, numberProblem, snap } from './blocks';
+import { BLOCK_DEFS, inputsOf, mainInput, delayBytes, newBlock, numberProblem, snap } from './blocks';
 import type { Block, BlockType, CurveShape, NumberDef } from './blocks';
 import { parseFormula } from './curve';
 
@@ -76,6 +76,11 @@ const withBlock = (p: Patch, b: Block): Patch => ({ ...p, blocks: { ...p.blocks,
 export const moveBlock = (p: Patch, id: number, x: number, y: number) =>
   withBlock(p, { ...p.blocks[id]!, x, y });
 
+export function switchGroup(p: Patch, id: number): Patch {
+  const { off, ...b } = p.blocks[id]!;
+  return withBlock(p, off ? b : { ...b, off: true });
+}
+
 export const flipBlock = (p: Patch, id: number) =>
   withBlock(p, { ...p.blocks[id]!, flip: !p.blocks[id]!.flip });
 
@@ -129,7 +134,7 @@ export function connect(p: Patch, from: number, to: number, input: string): Patc
 
 /** The input a block uses when it is placed in series with a cable, if it is free to be. */
 export function seriesInput(p: Patch, b: Block): string | null {
-  const input = inputsOf(b)[0]?.key;
+  const input = b.type === 'group' ? mainInput(b) : inputsOf(b)[0]?.key;
   if (!input || !BLOCK_DEFS[b.type].hasOutput) return null;
   return cablesOf(p).some((c) => c.from === b.id || (c.to === b.id && c.input === input)) ? null : input;
 }
@@ -149,6 +154,7 @@ export function insertInto(p: Patch, id: number, cable: number): Patch {
 /** A Delay's signal only affects later samples; every other input affects this one. */
 export function sameSample(p: Pick<Patch, 'blocks' | 'groups'>, c: Cable): boolean {
   const to = p.blocks[c.to]!;
+  if (to.type === 'group' && to.off) return c.input === mainInput(to);
   if (to.type === 'group') return passesAtOnce(p.groups, to.group!, c.input);
   return !(to.type === 'delay' && c.input === 'signal');
 }
@@ -214,7 +220,7 @@ export function hasUnmarkedLoop(p: Patch): boolean {
 // --- File format ---------------------------------------------------------
 
 export const FORMAT = 'dsp-patcher';
-export const VERSION = 4; // 3 added drawn and formula curves, 4 groups
+export const VERSION = 5; // 3 added drawn and formula curves, 4 groups, 5 sliders and switching groups off
 
 /** Version 1 stored the top left corner of a 160 wide box, and had no flip. */
 export const upgradeBlock = <B extends { x: number; y: number }>(b: B): B & { flip: boolean } =>
@@ -242,7 +248,7 @@ export function parsePatch(text: string): Patch {
 export function fromFile(raw: unknown): Patch {
   if (!isObj(raw) || raw.format !== FORMAT) return fail('This file is not a DSP patcher patch.');
   if (!isNum(raw.version) || raw.version > VERSION) return fail(`Patch version ${String(raw.version)} is newer than this app reads (${VERSION}).`);
-  if (![1, 2, 3, 4].includes(raw.version)) return fail(`Unknown patch version ${raw.version}.`);
+  if (![1, 2, 3, 4, 5].includes(raw.version)) return fail(`Unknown patch version ${raw.version}.`);
   if (typeof raw.name !== 'string' || !Array.isArray(raw.blocks) || !Array.isArray(raw.cables)) return fail('The patch is incomplete.');
 
   const p = emptyPatch();
@@ -319,7 +325,7 @@ function readCables(raw: unknown[], blocks: Record<number, Block>): Record<numbe
 
 /** What a copy of the group can be plugged into: one input per Input block inside. */
 export const portsOfGroup = (g: Group): NumberDef[] => Object.values(g.blocks).filter((b) => b.type === 'gin')
-  .map((b) => ({ key: `i${b.id}`, label: b.title ?? 'in', start: b.numbers.start! }));
+  .map((b) => ({ key: `i${b.id}`, label: b.title ?? 'in', start: b.numbers.start!, ...(b.switches.shown === 'slider' ? { slider: true } : {}) }));
 
 export const groupsInside = (blocks: Record<number, Block>) =>
   Object.values(blocks).flatMap((b) => (b.type === 'group' ? [b.group!] : []));
@@ -363,6 +369,7 @@ function readBlock(raw: unknown, old: boolean): Block {
   if (b.type === 'group') {
     if (!isId(raw.group)) return fail('A block is damaged.');
     b.group = raw.group;
+    if (raw.off === true) b.off = true;
     for (const [key, v] of Object.entries(raw.numbers)) if (isNum(v)) b.numbers[key] = v;
   }
   if (b.type === 'gin') {
@@ -376,7 +383,7 @@ function readBlock(raw: unknown, old: boolean): Block {
     b.numbers[key] = v;
   }
   for (const { key, options } of d.switches) {
-    const v = raw.switches[key];
+    const v = raw.switches[key] ?? (b.type === 'gin' ? 'cable' : undefined); // version 4 had no sliders
     if (typeof v !== 'string' || !options.includes(v)) return fail(`${blockName(b)} has no valid ${key}.`);
     b.switches[key] = v;
   }

@@ -1,16 +1,18 @@
 import './style.css';
-import { BLOCK_DEFS, BLOCK_ORDER, DELAY_BUDGET, formatKB, newBlock } from './model/blocks';
+import { BLOCK_DEFS, BLOCK_ORDER, DELAY_BUDGET, formatKB, mainInput, newBlock, snap } from './model/blocks';
 import type { BlockType } from './model/blocks';
 import { steady } from './model/compile';
 import { flatten } from './model/flatten';
 import {
-  addCopy, bringIn, duplicateBlocks, expose, groupBlocks, makeSeparate, renameGroup, sameness, takeOut, ungroup,
+  addCopy, bringIn, duplicateBlocks, expose, exposeSlider, groupBlocks, makeSeparate, renameGroup, sameness, swapGroup, takeOut, ungroup,
 } from './model/groups';
 import type { Saved } from './model/groups';
+import { EFFECTS, MOVERS, nameOf } from './model/effects';
 import { mutate } from './model/mutate';
 import type { MutateOptions } from './model/mutate';
 import {
-  blockName, canAdd, emptyPatch, fromFile, holds, parsePatch, portsOfGroup, removeBlock, removeCable, serialize, toFile, totalDelayBytes,
+  addBlock, blockName, blocksOf, cableInto, canAdd, connect, emptyPatch, fromFile, insertInto, moveBlock, parsePatch, portsOfGroup, removeBlock, removeCable,
+  serialize, switchGroup, toFile, totalDelayBytes,
 } from './model/patch';
 import type { Patch } from './model/patch';
 import { Player } from './audio/player';
@@ -23,7 +25,7 @@ import type { Stamp, View } from './ui/canvas';
 import { CurveEditor } from './ui/curve-editor';
 import { Deck } from './ui/deck';
 import { Inspector, button, h } from './ui/inspector';
-import { bodyBox, portsOf } from './ui/geometry';
+import { bodyBox, portsOf, slidersOf } from './ui/geometry';
 import { drawSymbol, math } from './ui/symbols';
 
 declare const __BUILD__: string;
@@ -216,21 +218,30 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) play
 
 // --- Palette: tap to add, or drag onto the canvas ----------------------------
 
-function paletteButton(label: string, stamp: () => Stamp | null, icon: () => HTMLCanvasElement) {
+function paletteButton(label: string, stamp: () => Stamp | null, icon: (() => HTMLCanvasElement) | null, tap = (s: Stamp) => canvas.addAtCentre(s)) {
   let dragged = false;
   const b = button(label, () => {
     const s = dragged ? null : stamp();
-    if (s) { canvas.reset(); canvas.addAtCentre(s); }
+    if (s) { canvas.reset(); tap(s); }
   });
   b.addEventListener('pointerdown', (e) => {
     if (!e.isPrimary || e.button !== 0) return;
     dragged = false;
     let held: Stamp | null = null;
+    let scrolling: number | null = null; // where the row was when a sideways swipe began
+    const strip = b.parentElement!;
     b.setPointerCapture(e.pointerId);
     const edge = $('palette').getBoundingClientRect().top;
     const move = (m: PointerEvent) => {
       if (m.pointerId !== e.pointerId) return;
-      if (!dragged && Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) > 10) { dragged = true; held = stamp(); }
+      const [dx, dy] = [m.clientX - e.clientX, m.clientY - e.clientY];
+      if (!dragged && Math.hypot(dx, dy) > 10) {
+        dragged = true;
+        // Sideways scrolls the row, upward picks the block up. The browser's own scrolling
+        // would claim diagonal drags too.
+        if (Math.abs(dx) > 2 * Math.abs(dy) && strip.scrollWidth > strip.clientWidth) scrolling = strip.scrollLeft; else held = stamp();
+      }
+      if (scrolling !== null) { strip.scrollLeft = scrolling - dx; return; }
       canvas.setGhost(dragged && m.clientY < edge ? held : null, { x: m.clientX, y: m.clientY });
     };
     const end = (u: PointerEvent) => {
@@ -244,7 +255,7 @@ function paletteButton(label: string, stamp: () => Stamp | null, icon: () => HTM
     b.addEventListener('pointerup', end);
     b.addEventListener('pointercancel', end);
   });
-  b.prepend(icon());
+  if (icon) b.prepend(icon());
   return b;
 }
 
@@ -272,41 +283,77 @@ function symbolIcon(type: BlockType): HTMLCanvasElement {
   return icon;
 }
 
-function groupIcon(title: string): HTMLCanvasElement {
-  const icon = document.createElement('canvas');
-  icon.width = 56 * devicePixelRatio;
-  icon.height = 36 * devicePixelRatio;
-  const ctx = icon.getContext('2d')!;
-  ctx.scale(devicePixelRatio, devicePixelRatio);
-  ctx.strokeStyle = ctx.fillStyle = canvas.colors.line;
-  ctx.strokeRect(3.5, 7.5, 49, 22);
-  ctx.textBaseline = 'middle';
-  math(ctx, [[title.slice(0, 1), 'italic'], ['(z)']], 28, 19, 15);
-  return icon;
+/** An effect, yours or one that comes with the app. Each one placed has contents of its own. */
+function effectStamp(saved: Saved): Stamp {
+  const g = saved.groups[saved.group]!;
+  const ports = portsOfGroup(g);
+  return {
+    sample: { ...newBlock(0, 'group', 0, 0), group: saved.group, title: g.name, ports, numbers: Object.fromEntries(ports.map((n) => [n.key, n.start])) },
+    add: (p, x, y) => { const q = bringIn(p, saved, true); return addCopy(q.patch, q.group, x, y); },
+    swap: (p, old) => swapGroup(p, old, saved),
+  };
 }
 
-/** Put a copy of a saved group on the canvas. */
-function groupStamp(saved: Saved): Stamp | null {
-  const g = saved.groups[saved.group]!;
-  const there = bringIn(store.base, saved);
-  if (store.group && holds(there.patch.groups, there.group, store.group)) { message(`${g.name} can't go inside itself.`); return null; }
-  const ports = portsOfGroup(g);
-  const sample = { ...newBlock(0, 'group', 0, 0), group: there.group, title: g.name, ports, numbers: Object.fromEntries(ports.map((n) => [n.key, n.start])) };
-  return { sample, add: (p, x, y) => { const q = bringIn(p, saved); return addCopy(q.patch, q.group, x, y); } };
+/** Tapping an effect puts it at the end of the line, so sound comes out with no wiring at all. */
+function addToLine(s: Stamp) {
+  let p = store.base;
+  if (!mainInput(s.sample)) { canvas.addAtCentre(s); return; }
+  if (!blocksOf(p).length) {
+    p = addBlock(p, 'in', 0, 0).patch;
+    p = connect(addBlock(p, 'out', 198, 0).patch, 1, 2, 'signal');
+  }
+  const out = blocksOf(p).find((b) => b.type === 'out' || b.type === 'gout');
+  const cable = out && cableInto(p, out.id, 'signal');
+  if (!cable) { canvas.addAtCentre(s); return; }
+  const from = p.blocks[cable.from]!;
+  const x = Math.max(snap(from.x + (from.type === 'group' ? 110 : 44) + 88 + 110), snap(out.x + 88));
+  const made = s.add(p, x, from.y);
+  p = insertInto(moveBlock(made.patch, out.id, x + 220, from.y), made.id, cable.id);
+  store.commit(p);
+  canvas.keepInView([made.id, out.id]);
+}
+
+/** A block of your own, starting as a bare wire, opened ready to fill. */
+function newEffect() {
+  ask('Name your block', '', (title) => {
+    let q = addBlock(addBlock(emptyPatch(), 'gin', 0, 0).patch, 'gout', 440, 0).patch;
+    q = connect(q, 1, 2, 'signal');
+    const mine: Saved = { group: 1, groups: { 1: { id: 1, name: title, blocks: q.blocks, cables: q.cables } } };
+    addToLine(effectStamp(mine));
+    const made = blocksOf(store.base).filter((b) => b.type === 'group').at(-1)!;
+    store.go([...store.path, made.id]);
+  });
 }
 
 let library: Saved[] = [];
+type Page = 'effects' | 'parts';
+const page: Record<'top' | 'inside', Page> = { top: 'effects', inside: 'parts' };
 let paletteButtons: (readonly [BlockType, HTMLButtonElement])[] = [];
 function drawPalette() {
-  const inside = store.path.length > 0;
-  const types: BlockType[] = inside ? ['gin', 'gout', ...BLOCK_ORDER.filter((t) => t !== 'out')] : BLOCK_ORDER;
-  paletteButtons = types.map((type) => [type, paletteButton(BLOCK_DEFS[type].title, () => stampOf(type), () => symbolIcon(type))] as const);
-  $('palette').replaceChildren(...paletteButtons.map(([, b]) => b), ...library.map((s) => {
-    const { name: title } = s.groups[s.group]!;
-    const b = paletteButton(title, () => groupStamp(s), () => groupIcon(title));
-    b.classList.add('own');
+  const where = store.path.length ? 'inside' : 'top';
+  const tabs = h('div', 'tabs', ...(['effects', 'parts'] as const).map((k) => {
+    const b = button(k, () => { page[where] = k; drawPalette(); }, page[where] === k ? 'on' : '');
+    b.setAttribute('aria-pressed', String(page[where] === k));
     return b;
   }));
+  const strip = h('div', 'strip');
+  paletteButtons = [];
+  if (page[where] === 'parts') {
+    const types: BlockType[] = store.path.length ? ['gin', 'gout', ...BLOCK_ORDER.filter((t) => t !== 'out')] : BLOCK_ORDER;
+    paletteButtons = types.map((type) => [type, paletteButton(BLOCK_DEFS[type].title, () => stampOf(type), () => symbolIcon(type))] as const);
+    strip.append(...paletteButtons.map(([, b]) => b));
+  } else {
+    const make = (s: Saved, cls: string) => {
+      const b = paletteButton(nameOf(s), () => effectStamp(s), null, addToLine);
+      b.className = `effect ${cls}`;
+      return b;
+    };
+    strip.append(...EFFECTS.map((s) => make(s, '')), h('span', 'gap'), ...MOVERS.map((s) => make(s, 'mover')),
+      ...(library.length ? [h('span', 'gap')] : []), ...library.map((s) => make(s, 'own')), button('+ new', newEffect, 'effect new'));
+  }
+  const scroll = $('palette').querySelector('.strip')?.scrollLeft ?? 0;
+  $('palette').replaceChildren(tabs, strip);
+  strip.scrollLeft = scroll;
   syncControls();
 }
 canvas.onColors = () => { drawPalette(); curveEditor.draw(); };
@@ -344,7 +391,7 @@ function saveGroup(p: Patch, group: number) {
   library = [...library.filter((s) => s.groups[s.group]!.name !== title), own];
   saveLibrary();
 }
-const inLibrary = (p: Patch, group: number) => { const now = sameness(takeOut(p, group)); return library.some((s) => sameness(s) === now); };
+const inLibrary = (p: Patch, group: number) => { const now = sameness(takeOut(p, group)); return [...EFFECTS, ...MOVERS, ...library].some((s) => sameness(s) === now); };
 
 function change(o: MutateOptions, only?: number[]) {
   const { patch, changed } = mutate(store.base, o, only && new Set(only));
@@ -358,7 +405,8 @@ inspector.actions = (id) => {
   const copies = b?.type === 'group' ? [store.whole.blocks, ...Object.values(store.whole.groups).map((g) => g.blocks)]
     .flatMap((k) => Object.values(k)).filter((k) => k.group === b.group).length : 0;
   return {
-    expose: store.path.length && b?.type !== 'gout' ? (block, input) => { store.commit(expose(store.base, block, input)); canvas.select({ kind: 'block', id: block }); } : null,
+    expose: store.path.length && b?.type !== 'gout' ? (block, input, slider) => { store.commit((slider ? exposeSlider : expose)(store.base, block, input)); canvas.select({ kind: 'block', id: block }); } : null,
+    power: (block) => store.commit(switchGroup(store.base, block)),
     group: (ids) => ask('Name this group', '', (title) => {
       try {
         const made = groupBlocks(store.base, ids, title);
@@ -527,6 +575,7 @@ function offlineSupport() {
 
 // Read by the browser tests.
 Object.assign(window, { patcher: {
+  sliders: (id: number) => slidersOf(store.patch.blocks[id]!),
   store, canvas, player,
   /** Screen position of an input by index, or of the output. */
   port: (id: number, input: number | null) => canvas.toScreen(

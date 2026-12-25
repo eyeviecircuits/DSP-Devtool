@@ -55,6 +55,7 @@ let finger: Finger;
 test.beforeEach(async ({ page, context }) => {
   finger = new Finger(await context.newCDPSession(page));
   await open(page);
+  await page.locator('#palette').getByRole('button', { name: 'parts' }).tap();
 });
 
 test('20 blocks and a feedback loop by touch, then undo to empty and redo', async ({ page }) => {
@@ -187,6 +188,14 @@ test('a version 1 autosave opens, and its undo history still works', async ({ pa
   expect((await patch(page)).blocks).toEqual({});
 });
 
+test('swiping the bottom row scrolls it instead of picking something up', async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 820 });
+  await page.locator('#palette').getByRole('button', { name: 'effects' }).tap();
+  await finger.drag({ x: 500, y: 760 }, { x: 250, y: 750 });
+  expect(await page.locator('.strip').evaluate((e) => e.scrollLeft)).toBeGreaterThan(200);
+  expect((await patch(page)).blocks).toEqual({});
+});
+
 test('two fingers pan and zoom, and never move a block', async ({ page }) => {
   await add(page, 'Add');
   const p = await patch(page);
@@ -316,7 +325,7 @@ test('groups: select, name, open, edit, reuse, undo', async ({ page }) => {
   expect(Object.values<any>(p.blocks).map((k) => k.type)).toEqual(['in', 'out', 'group']);
   expect(p.blocks[5].ports.map((n: any) => n.label)).toEqual(['in']);
 
-  await page.locator('#panel').getByRole('button', { name: 'Open', exact: true }).tap();
+  await page.getByRole('button', { name: 'Look inside' }).tap();
   await expect(page.locator('#crumbs')).toContainText('later');
   expect(Object.values<any>((await patch(page)).blocks).map((k) => k.type)).toEqual(['delay', 'multiply', 'gin', 'gout']);
   await page.waitForTimeout(100);
@@ -327,6 +336,7 @@ test('groups: select, name, open, edit, reuse, undo', async ({ page }) => {
   p = await patch(page);
   expect(p.blocks[5].ports.map((n: any) => n.label)).toEqual(['in', 'time']);
 
+  await page.locator('#palette').getByRole('button', { name: 'effects' }).tap();
   await page.locator('#palette').getByRole('button', { name: 'later' }).tap(); // from the library
   p = await patch(page);
   expect(Object.values<any>(p.blocks).filter((k) => k.type === 'group')).toHaveLength(2);
@@ -337,6 +347,67 @@ test('groups: select, name, open, edit, reuse, undo', async ({ page }) => {
   const undo = page.getByRole('button', { name: 'Undo' });
   while (await undo.isEnabled()) await undo.tap();
   expect(await patch(page)).toMatchObject({ blocks: {}, groups: {} });
+});
+
+test('effects: tap to build a line, slide, switch off, swap, look inside', async ({ page }) => {
+  await page.locator('#palette').getByRole('button', { name: 'effects' }).tap();
+  const tap = (name: string) => page.locator('#palette').getByRole('button', { name, exact: true }).tap();
+  const line = async () => {
+    const p = await patch(page);
+    const names: string[] = [];
+    let at = Object.values<any>(p.blocks).find((b) => b.type === 'out').id;
+    for (let k = 0; k < 9; k++) {
+      const b = p.blocks[at];
+      names.unshift(b.title ?? b.type);
+      const main = b.type === 'group' ? b.ports.find((n: any) => !n.slider)?.key : 'signal';
+      const c = Object.values<any>(p.cables).find((q) => q.to === at && q.input === main);
+      if (!c) break;
+      at = c.from;
+    }
+    return names;
+  };
+  await tap('drive');
+  await tap('delay');
+  expect(await line()).toEqual(['in', 'drive', 'delay', 'out']);
+  const id = async (title: string) => Object.values<any>((await patch(page)).blocks).find((b) => b.title === title)?.id;
+  const slider = async (title: string, label: string) => page.evaluate(([t, l]) => {
+    const { store, canvas } = (window as any).patcher;
+    const b = Object.values<any>(store.patch.blocks).find((k) => k.title === t);
+    const { box, key } = (window as any).patcher.sliders(b.id).find((s: any) => s.label === l);
+    return { a: canvas.toScreen({ x: box.x0, y: (box.y0 + box.y1) / 2 }), z: canvas.toScreen({ x: box.x1, y: (box.y0 + box.y1) / 2 }), key };
+  }, [title, label]);
+  const time = await slider('delay', 'time');
+  await finger.drag({ x: time.a.x + 30, y: time.a.y }, { x: time.a.x + (time.z.x - time.a.x) * 0.25, y: time.a.y });
+  expect((await patch(page)).blocks[await id('delay')].numbers[time.key]).toBeCloseTo(0.25, 1);
+
+  // Something that moves a slider: an lfo onto the drive's tone.
+  await tap('lfo');
+  await page.getByRole('button', { name: 'Fit' }).tap();
+  const [lfo, drive] = [await id('lfo'), await id('drive')];
+  await finger.drag(await port(page, lfo, null), await port(page, drive, 2));
+  expect(Object.values<any>((await patch(page)).cables).find((c) => c.from === lfo)).toMatchObject({ to: drive });
+
+  const m = await middle(page, drive);
+  await page.touchscreen.tap(m.x, m.y);
+  await page.getByRole('button', { name: 'Turn off' }).tap();
+  expect((await patch(page)).blocks[drive].off).toBe(true);
+  // Drag fold onto the drive to swap it. The lfo's cable has no matching slider there and goes.
+  const f = (await page.locator('#palette').getByRole('button', { name: 'fold' }).boundingBox())!;
+  await page.waitForTimeout(400);
+  await finger.drag({ x: f.x + 20, y: f.y + 20 }, await middle(page, drive), 10);
+  expect(await line()).toEqual(['in', 'fold', 'delay', 'out']);
+
+  const d = await middle(page, await id('delay'));
+  await page.touchscreen.tap(d.x, d.y);
+  await page.getByRole('button', { name: 'Look inside' }).tap();
+  expect(Object.values<any>((await patch(page)).blocks).map((b) => b.type)).toContain('delay');
+  await page.getByRole('button', { name: 'Back' }).tap();
+  await page.locator('#palette').getByRole('button', { name: '+ new' }).tap();
+  await page.getByLabel('Name your block').fill('mine');
+  await page.getByRole('button', { name: 'OK' }).tap();
+  expect(Object.values<any>((await patch(page)).blocks).map((b) => b.type)).toEqual(['gin', 'gout']);
+  await page.getByRole('button', { name: 'Back' }).tap();
+  expect(await line()).toEqual(['in', 'fold', 'delay', 'mine', 'out']);
 });
 
 test('snapshots and mutate', async ({ page }) => {
@@ -383,7 +454,7 @@ test('autosave survives closing, with undo history; files round-trip', async ({ 
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Save' }).tap();
   const file = await (await download).path();
-  expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ format: 'dsp-patcher', version: 4 });
+  expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ format: 'dsp-patcher', version: 5 });
   await page.close();
 
   const again = await context.newPage();
@@ -418,6 +489,7 @@ test('a second tab shows the patch but does not save over the first', async ({ p
   await open(other);
   expect(await patch(other)).toEqual(p);
   await expect(other.locator('#messages')).toContainText('open in another tab');
+  await other.locator('#palette').getByRole('button', { name: 'parts' }).tap();
   await add(other, 'Add');
   await other.close();
   await page.reload();

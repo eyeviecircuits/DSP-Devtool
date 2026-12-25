@@ -30,11 +30,17 @@ export interface Block {
   group?: number;
   title?: string; // group: its name; gin: the input's name
   ports?: NumberDef[];
+  /** group: switched off, so its first cable input goes straight through. */
+  off?: boolean;
 }
+
+/** The input that carries a group's main signal: its first that isn't a slider. */
+export const mainInput = (b: Block) => b.ports?.find((n) => !n.slider)?.key;
 
 export const inputsOf = (b: Block): NumberDef[] => b.ports ?? BLOCK_DEFS[b.type].inputs;
 
-export interface NumberDef { key: string; label: string; start: number }
+/** slider: shown on a group as a slider from 0 to 1 instead of a plain input. */
+export interface NumberDef { key: string; label: string; start: number; slider?: boolean }
 export interface SwitchDef { key: string; label: string; options: string[]; start: string }
 export interface BlockDef {
   type: BlockType;
@@ -78,7 +84,7 @@ export const BLOCK_DEFS: Record<BlockType, BlockDef> = {
   pot: def('pot', 'Pot', [], [], [s('index', count(8), '1', 'pot')]),
   toggle: def('toggle', 'Toggle', [], [], [s('index', count(4), '1', 'toggle')]),
   group: def('group', 'Group', []),
-  gin: def('gin', 'Input', [], [n('start', 0, 'new copies start at')]),
+  gin: def('gin', 'Input', [], [n('start', 0, 'starts at')], [s('shown', ['cable', 'slider'], 'cable', 'shown as')]),
   gout: def('gout', 'Output', [n('signal')], [], [], false),
 };
 

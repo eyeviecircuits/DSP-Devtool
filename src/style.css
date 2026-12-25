@@ -134,16 +134,24 @@ button:disabled { color: var(--dim); opacity: .5; }
 #curve .help { min-height: 34px; color: var(--dim); line-height: 17px; font-size: 12px; }
 #curve .help.loud { color: var(--accent); }
 
-#palette {
-  display: flex; overflow-x: auto; touch-action: pan-x; border-top: 1px solid var(--line);
-  padding: 0 var(--right) 0 var(--left);
-}
-#palette button {
-  flex: 1 0 56px; height: 66px; padding: 4px 0 0; border: 0; touch-action: pan-x; font-size: 11.5px; color: var(--dim);
+#palette { display: flex; border-top: 1px solid var(--line); padding: 0 var(--right) 0 var(--left); }
+.tabs { flex: none; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
+.tabs button { flex: 1; width: 84px; min-height: 44px; border: 0; padding: 0; }
+.strip { flex: 1; display: flex; overflow-x: auto; touch-action: none; }
+.strip button {
+  flex: 1 0 56px; height: 88px; padding: 8px 0 6px; border: 0; touch-action: none; font-size: 11.5px; color: var(--dim);
   display: flex; flex-direction: column; align-items: center; justify-content: space-evenly;
 }
-#palette button:active { background: var(--rule); }
-#palette .own { color: var(--wave); text-transform: none; }
+.strip .effect {
+  flex: 1 0 auto; height: 56px; min-width: 72px; margin: 16px 4px; padding: 0 12px; border: 1px solid var(--line); color: var(--line);
+  font: italic 20px "STIX Two Text", "Times New Roman", serif; text-transform: none; justify-content: center;
+}
+.strip .mover { border-style: dashed; }
+.strip .own { color: var(--wave); border-color: var(--wave); }
+.strip .new { color: var(--dim); border-color: var(--rule); }
+.gap { flex: none; width: 10px; }
+.turned { align-self: center; color: var(--wave); padding-right: 6px; white-space: nowrap; }
+#palette .strip button:active { background: var(--rule); }
 #palette canvas { width: 56px; height: 36px; pointer-events: none; }
 
 #status {
@@ -155,7 +163,7 @@ button:disabled { color: var(--dim); opacity: .5; }
 
 #fault, #messages { position: absolute; z-index: 1; left: calc(var(--left) + 10px); top: calc(var(--top) + 54px); max-width: calc(100vw - 20px); }
 #fault { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px; background: var(--bg); border: 2px solid var(--accent); }
-#messages { top: auto; z-index: 3; bottom: calc(var(--bottom) + 200px); max-width: min(560px, calc(100vw - 20px)); }
+#messages { top: auto; z-index: 3; bottom: calc(var(--bottom) + 220px); max-width: min(560px, calc(100vw - 20px)); }
 .message { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 6px 6px 6px 12px; background: var(--bg); border: 1px solid var(--accent); -webkit-user-select: text; user-select: text; }
 .message span { flex: 1; }
 

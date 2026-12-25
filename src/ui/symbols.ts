@@ -1,13 +1,14 @@
 // Draws the blocks as signal-flow symbols.
+import { mainInput } from '../model/blocks';
 import type { Block } from '../model/blocks';
 import { curveFunction } from '../model/curve';
 import { formatNumber } from '../model/decimal';
 import { cableInto } from '../model/patch';
 import type { Patch } from '../model/patch';
-import { bodyBox, fitsInside, labelsOf, portsOf } from './geometry';
+import { bodyBox, fitsInside, labelsOf, portsOf, slidersOf } from './geometry';
 import type { Point, Port } from './geometry';
 
-export interface Colors { bg: string; grid: string; line: string; dim: string; accent: string; wave: string }
+export interface Colors { bg: string; grid: string; line: string; dim: string; accent: string; wave: string; fill: string }
 type Ctx = CanvasRenderingContext2D;
 
 export const MONO = 'ui-monospace, Menlo, monospace';
@@ -97,19 +98,7 @@ export function drawSymbol(ctx: Ctx, p: Patch, b: Block, c: Colors, width: numbe
     case 'out': circle(0, 0, 5); ink(); math(ctx, [['y', 'italic'], ['['], ['n', 'italic'], [']']], x, y - 22, 20); break;
     case 'gin': circle(0, 0, 5); ink(); math(ctx, [[b.title!, 'italic']], x, y - 21, 17); break;
     case 'gout': circle(0, 0, 5); ink(); math(ctx, [['out', 'italic']], x, y - 21, 17); break;
-    case 'group': {
-      box();
-      ink();
-      const names = b.ports!.length > 1;
-      if (names) {
-        ctx.font = `11px ${MONO}`;
-        ctx.textAlign = b.flip ? 'right' : 'left';
-        for (const q of portsOf(b)) if (q.input) ctx.fillText(b.ports!.find((n) => n.key === q.input)!.label, q.tip.x + d * 7, q.tip.y);
-      }
-      const aside = names ? Math.max(...b.ports!.map((n) => n.label.length)) * 6.7 + 12 : 0;
-      math(ctx, [[b.title!, 'italic']], x + d * aside / 2, y, 18, k.x1 - k.x0 - aside - 12);
-      break;
-    }
+    case 'group': drawPiece(ctx, b, c, width, color, {}); break;
     case 'delay': box(); ink(); math(ctx, delayRuns(p, b), x, y + 3, 23, 118); break;
     case 'add': circle(0, 0, 22); path([[-9, 0], [9, 0]]); path([[0, -9], [0, 9]]); break;
     case 'multiply':
@@ -164,6 +153,87 @@ export function drawSymbol(ctx: Ctx, p: Patch, b: Block, c: Colors, width: numbe
       ink(); math(ctx, [['t', 'italic'], [b.switches.index!, 'sub']], x, over - 3, 20);
     }
   }
+}
+
+/** What is happening inside a big block right now. */
+export interface Live {
+  /** Its recent output, as in canvas.ts. */
+  rows?: Float32Array;
+  head?: number;
+  /** The present value of a slider something else is turning, or undefined if nothing is. */
+  turned?: (key: string) => number | undefined;
+  legible?: boolean;
+}
+
+export function drawPiece(ctx: Ctx, b: Block, c: Colors, width: number, color: string, live: Live) {
+  const k = bodyBox(b);
+  ctx.lineWidth = width;
+  ctx.strokeStyle = color;
+  ctx.fillStyle = c.bg;
+  ctx.fillRect(k.x0, k.y0, k.x1 - k.x0, k.y1 - k.y0);
+  ctx.strokeRect(k.x0, k.y0, k.x1 - k.x0, k.y1 - k.y0);
+  ctx.globalAlpha = b.off ? 0.4 : 1;
+  ctx.fillStyle = color;
+  ctx.textBaseline = 'middle';
+  math(ctx, [[b.title!, 'italic']], b.x, k.y0 + 18, 23, k.x1 - k.x0 - 84);
+
+  // Its output: about a second, newest on the side it leaves from.
+  const [left, right] = [k.x0 + 14, k.x1 - 14];
+  const y = b.y - 9;
+  ctx.fillStyle = c.wave;
+  if (live.rows && !b.off) {
+    // A mover's 0 to 1 fills the space; sound is drawn around the middle, on one scale everywhere.
+    const mover = !mainInput(b);
+    const height = (v: number) => Math.min(22, Math.max(-22, mover ? v * 44 - 22 : v * 40));
+    const { rows } = live;
+    const head = live.head ?? 0;
+    const count = rows.length / 2;
+    const steps = Math.floor((right - left) / 3);
+    const each = 14;
+    const newest = Math.floor((head - 1) / each) * each;
+    for (let s = 0; s < steps; s++) {
+      let [low, high] = [Infinity, -Infinity];
+      for (let q = 0; q < each; q++) {
+        const r = (((newest - s * each - q) % count) + count) % count * 2;
+        low = Math.min(low, rows[r]!); high = Math.max(high, rows[r + 1]!);
+      }
+      const [up, down] = [height(high), height(low)];
+      ctx.fillRect(b.flip ? left + s * 3 : right - s * 3 - 2, y - up - 0.6, 2, up - down + 1.2);
+    }
+  } else ctx.fillRect(left, y - 0.6, right - left, 1.2);
+
+  // On or off, in the corner.
+  ctx.beginPath();
+  ctx.arc(k.x1 - 18, k.y0 + 18, 6, 0, Math.PI * 2);
+  ctx.strokeStyle = color;
+  ctx.fillStyle = b.off ? c.bg : color;
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.textAlign = 'left';
+  ctx.font = `13px ${MONO}`;
+  for (const { key, label, box } of slidersOf(b)) {
+    const turned = live.turned?.(key);
+    const v = Math.min(1, Math.max(0, turned ?? b.numbers[key]!));
+    ctx.fillStyle = c.fill;
+    ctx.fillRect(box.x0, box.y0, (box.x1 - box.x0) * v, box.y1 - box.y0);
+    ctx.lineWidth = width * 0.7;
+    ctx.strokeStyle = turned === undefined ? c.line : c.wave;
+    ctx.strokeRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
+    if (live.legible === false) continue;
+    ctx.fillStyle = c.line;
+    ctx.fillText(label, box.x0 + 10, (box.y0 + box.y1) / 2 + 1);
+  }
+  // Other cable inputs, by name.
+  for (const q of portsOf(b)) {
+    const n = b.ports!.find((r) => r.key === q.input);
+    if (!n || n.slider || q.tip.y === b.y) continue;
+    ctx.fillStyle = c.line;
+    ctx.textAlign = b.flip ? 'right' : 'left';
+    ctx.fillText(n.label, q.tip.x + (b.flip ? -14 : 14), q.tip.y);
+  }
+  ctx.textAlign = 'left';
+  ctx.globalAlpha = 1;
 }
 
 /** Lines out to the ports nothing is plugged into, and the text beside the symbol. */
